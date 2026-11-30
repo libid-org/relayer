@@ -218,7 +218,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_floors_cost_only_their_nonzero_bytes() {
+    fn the_floors_cost_their_significant_bytes() {
         let message = ExecuteMessage::default();
         let authorization = ExecuteAuthorization {
             signatures: vec![SessionSignature {
