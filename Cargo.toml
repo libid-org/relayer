@@ -3,7 +3,7 @@
 [workspace.dependencies]
 # Pinned to a commit; its embedded artifacts are vendored by
 # `scripts/vendor-contracts.sh` (see the README).
-libid-contracts = { git = "https://github.com/libid-org/libID-contracts", rev = "fdbcc68fa3efde928517f5049fa5b2170fa6bf50" }
+libid-contracts = { git = "https://github.com/libid-org/libID-contracts", rev = "392ace77074074a2fa85a9a1170a20a0af7b6c69" }
 
 [package]
 name = "relayer"
