@@ -551,11 +551,10 @@ pub(crate) async fn vouched<P: Provider>(
         let factory = WalletFactory::new(config.factory, provider);
         factory.latest().call().await.map_err(node)?.version
     } else {
-        // No forwarder: a delegation to the zero address leaves no code to match.
-        let vouched = check_target(provider, config.factory, Address::ZERO, wallet);
+        let vouched = check_target(provider, config.factory, wallet);
         match vouched.await.map_err(node)? {
             Some(Target::FactoryWallet(release)) => release.version,
-            Some(Target::Account(_)) | None => return Err(Refusal::UnknownWallet),
+            _ => return Err(Refusal::UnknownWallet),
         }
     };
     if !config.supported_releases.contains(&version) {
