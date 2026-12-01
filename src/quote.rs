@@ -33,15 +33,18 @@ use crate::{
         before,
         cuts,
         decode,
+        genesis,
+        kind,
         outer,
         refunds,
         reverted,
-        signed_in,
         target,
         under_max,
         under_max_value,
         Create,
+        Identity,
         Refusal,
+        Terms,
     },
     config::Config,
     gas::{
@@ -66,8 +69,8 @@ pub struct Draft {
     pub data: Bytes,
 }
 
-/// What the client signs: `call_gas`, and a refund of at least `value + min_refund`
-/// for a send at `gas_limit`.
+/// What the client signs: `call_gas`, and a refund of at least
+/// `value + min_refund + surcharge + debt` for a send at `gas_limit`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Quote {
     /// The least gas the wallet gives each call, one floor per call: what it used and a
@@ -85,16 +88,32 @@ pub struct Quote {
     pub l1_fee_bound: U256,
     /// `gas_limit × max_fee_per_gas + l1_fee_bound`.
     pub min_refund: U256,
+    /// `fee_percent` of `min_refund` while the ledger's losses exceed its repayments.
+    pub surcharge: U256,
+    /// The identity's losses not yet repaid.
+    pub debt: U256,
     /// The latest block time the quote is priced for, in Unix seconds.
     pub valid_until: u64,
 }
 
 impl Draft {
-    /// Quote this draft against `config` on the chain `provider` reads.
+    /// [`Self::quote_with`] an identity that owes nothing, with no surcharge.
     pub async fn quote<P: Provider>(
         &self,
         provider: &P,
         config: &Config,
+    ) -> Result<Quote, Refusal> {
+        self.quote_with(provider, config, |_| Ok(Terms::default()))
+            .await
+    }
+
+    /// Quote this draft against `config` on the chain `provider` reads, and its
+    /// identity's `terms`.
+    pub async fn quote_with<P: Provider>(
+        &self,
+        provider: &P,
+        config: &Config,
+        terms: impl FnOnce(Identity) -> Result<Terms, String>,
     ) -> Result<Quote, Refusal> {
         let (message, authorization, executions) =
             decode(&self.data).ok_or(Refusal::NoncanonicalData)?;
@@ -104,17 +123,21 @@ impl Draft {
             config,
             &outer(config, wallet, create, &self.data, message.value),
         )?;
-        // Only the target, then the sign-in, refuse for the draft; the rest fail as the
+        // Only the target, then the kind, refuse for the draft; the rest fail as the
         // node.
         let target = async {
             let value = message.value;
             let target = target(provider, config, wallet, create, &self.data, value);
-            let (call, signed_in) =
-                tokio::join!(target, signed_in(provider, wallet, &executions));
+            let parts = (&message, &authorization, &executions[..]);
+            let (call, kind, identity) = tokio::join!(
+                target,
+                kind(provider, config, wallet, parts),
+                genesis(provider, wallet, create)
+            );
             let call = call?;
-            signed_in.map(|()| call)
+            Ok((call, kind?, identity?))
         };
-        let (call, header, tip) = tokio::try_join!(
+        let ((call, kind, identity), header, tip) = tokio::try_join!(
             target,
             gas::latest(provider),
             gas::tip(provider, config.tip_percentile),
@@ -144,7 +167,7 @@ impl Draft {
         let unmeasured = unmeasured(&message, &authorization, refunds, &call_gas);
         let (floors, create) = ((&call_gas[..], before.as_deref()), create.is_some());
         let gas_limit = gas::limit(&sim, unmeasured, floors.0, floors.1, create);
-        under_max(gas_limit, config)?;
+        under_max(gas_limit, kind.max_gas(config))?;
         let growth = config.quote_validity + config.inclusion_window;
         let floor = gas::grown(config, &header, growth)?;
         let grown = gas::grown(config, &header, config.quote_validity)?;
@@ -154,12 +177,15 @@ impl Draft {
         let l1 = gas::l1_fee_bound(provider, config, &call, gas_limit, latest);
         let l1_fee_bound = l1.await?;
         let min_refund = gas::cost(gas_limit, max_fee_per_gas, l1_fee_bound);
+        let terms = terms(identity).map_err(Refusal::Node)?;
         Ok(Quote {
             call_gas,
             gas_limit,
             max_fee_per_gas,
             l1_fee_bound,
             min_refund,
+            surcharge: terms.surcharge(min_refund, config),
+            debt: terms.debt,
             valid_until: now + config.quote_validity.as_secs(),
         })
     }

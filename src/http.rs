@@ -2,7 +2,9 @@
 //!
 //! - `GET  /v1/config`
 //! - `POST /v1/quote`: a [`Draft`]
-//! - `POST /v1/relay`: a [`Request`]; `202 {id, status}`
+//! - `POST /v1/relay`: a [`Request`]; `202 {id, status}`. With per-IP limits on, the
+//!   client is the rightmost `X-Forwarded-For` entry, and a request without it is
+//!   refused
 //! - `GET  /v1/relay/{id}`
 //! - `GET  /health`: `OK` while the last tick succeeded recently, else `503`
 //! - `GET  /metrics`, on a listener of its own
@@ -40,6 +42,7 @@ use axum::{
     },
     http::{
         header,
+        HeaderMap,
         HeaderValue,
         StatusCode as C,
     },
@@ -56,6 +59,10 @@ use axum::{
     Router,
 };
 use libid_contracts::bindings::wallet::WalletFactory;
+use libid_limits::client_ip::{
+    ClientSource,
+    XForwardedFor,
+};
 use prometheus_client::{
     metrics::{
         counter::Counter,
@@ -282,6 +289,7 @@ async fn config<P: Provider + 'static>(State(s): S<P>) -> Answer {
         "maxFeePercent": c.max_fee_percent,
         "maxCancelFeePercent": c.max_cancel_fee_percent,
         "l1MarginPercent": c.l1_margin,
+        "feePercent": c.fee_percent,
         "inclusionWindowSeconds": c.inclusion_window.as_secs(),
         "quoteValiditySeconds": c.quote_validity.as_secs(),
         "queueWaitSeconds": c.queue_wait.as_secs(),
@@ -293,7 +301,7 @@ type Answer = Result<Response, Response>;
 
 async fn quote<P: Provider + 'static>(State(s): S<P>, body: Bytes) -> Answer {
     let r = &s.relayer;
-    let q = parse::<Draft>(&body)?.quote(&r.provider, r.config()).await;
+    let q = r.quote(&parse::<Draft>(&body)?).await;
     let q = q.map_err(|refusal| s.refused(refusal))?;
     Ok(Json(json!({
         "relayer": r.config().relayer,
@@ -302,13 +310,30 @@ async fn quote<P: Provider + 'static>(State(s): S<P>, body: Bytes) -> Answer {
         "maxFeePerGas": q.max_fee_per_gas.to_string(),
         "l1FeeBound": q.l1_fee_bound.to_string(),
         "minRefund": q.min_refund.to_string(),
+        "surcharge": q.surcharge.to_string(),
+        "debt": q.debt.to_string(),
         "validUntil": q.valid_until,
     }))
     .into_response())
 }
 
-async fn relay<P: Provider + 'static>(State(s): S<P>, body: Bytes) -> Answer {
-    let submitted = s.relayer.submit(&parse::<Request>(&body)?).await;
+async fn relay<P: Provider + 'static>(
+    State(s): S<P>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Answer {
+    let client = match s.relayer.config().per_ip {
+        Some(_) => Some(XForwardedFor.resolve(&headers).map_err(|e| {
+            error(
+                C::BAD_REQUEST,
+                "BadRequest",
+                &format!("{e}: X-Forwarded-For"),
+            )
+        })?),
+        None => None,
+    };
+    let request = parse::<Request>(&body)?;
+    let submitted = s.relayer.submit(&request, client).await;
     let (id, status) = submitted.map_err(|refusal| s.refused(refusal))?;
     let body = json!({"id": id, "status": status});
     Ok((C::ACCEPTED, Json(body)).into_response())
@@ -381,8 +406,8 @@ async fn scrape<P: Provider + 'static>(State(s): S<P>) -> Response {
     );
     let since = Some(s.since_tick().1.as_secs() as f64);
     gauge("since_last_tick_seconds", "Since the last good tick", since);
-    let left = r.budget_left().ok().map(f64::from);
-    gauge("budget_left_wei", "The global loss budget left", left);
+    let debt = r.debt().ok().map(f64::from);
+    gauge("debt_wei", "The identities' losses not yet repaid", debt);
     let mut text = String::new();
     prometheus_client::encoding::text::encode(&mut text, &registry).expect("a String");
     let openmetrics = "application/openmetrics-text; version=1.0.0; charset=utf-8";
@@ -415,7 +440,11 @@ fn described(refusal: &Refusal) -> (C, Value) {
     let (status, message) = match refusal {
         NoncanonicalData => (C::BAD_REQUEST, "data does not re-encode to itself"),
         RefundMissing => (C::BAD_REQUEST, "no top-level Execution(relayer, R, \"\")"),
-        SignInMissing => (C::BAD_REQUEST, "the batch carries no sign-in"),
+        SignInMissing => (
+            C::BAD_REQUEST,
+            "the batch carries no sign-in and is not signed by live sessions alone",
+        ),
+        OnboardingUnsponsored => (C::BAD_REQUEST, "onboarding is not sponsored here"),
         RefundTooLow { .. } => (C::BAD_REQUEST, "sign a refund of at least `required`"),
         GasLimitTooLow { .. } => (C::BAD_REQUEST, "quote again for `required` gas"),
         GasLimitTooHigh { .. } => (C::BAD_REQUEST, "the batch needs over `max` gas"),
@@ -432,10 +461,18 @@ fn described(refusal: &Refusal) -> (C, Value) {
         DeadlineTooFar { .. } => (C::BAD_REQUEST, "the deadline is past `max`"),
         Reverted { .. } => (C::BAD_REQUEST, "the batch reverts"),
         IdentityBusy { .. } => (C::CONFLICT, "a batch of the identity is in flight"),
-        IdentityHeld { .. } => (C::TOO_MANY_REQUESTS, "a loss holds the identity"),
-        OverBudget { .. } => (
-            C::SERVICE_UNAVAILABLE,
-            "the worst loss is over what is left of the global budget",
+        DebtOwed { .. } => (
+            C::PAYMENT_REQUIRED,
+            "repay `debt` first with a batch of refund calls only",
+        ),
+        RepayFailed => (
+            C::FORBIDDEN,
+            "a repay of the identity failed: it is not sponsored",
+        ),
+        WindowFull { .. } => (C::TOO_MANY_REQUESTS, "a gas window is full until `until`"),
+        ClientHeld { .. } => (
+            C::TOO_MANY_REQUESTS,
+            "a batch from this IP did not repay: held until `until`",
         ),
         RelayerUnderfunded { .. } | Paused => (C::SERVICE_UNAVAILABLE, "sending paused"),
         Node(_) => (C::SERVICE_UNAVAILABLE, "the node could not answer"),
@@ -451,10 +488,10 @@ fn described(refusal: &Refusal) -> (C, Value) {
             json!({ "max": max })
         }
         ValueTooHigh { max } => json!({ "max": wei(max) }),
-        OverBudget { worst, left } => json!({"worst": wei(worst), "left": wei(left)}),
+        DebtOwed { debt } => json!({ "debt": wei(debt) }),
         UnsupportedRelease { version } => json!({ "version": version }),
         IdentityBusy { id } => json!({ "id": id }),
-        IdentityHeld { until } => json!({ "until": until }),
+        WindowFull { until } | ClientHeld { until } => json!({ "until": until }),
         Reverted { data, .. } => json!({ "data": data }),
         _ => return (status, body),
     };

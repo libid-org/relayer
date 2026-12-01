@@ -1,6 +1,6 @@
 //! The HTTP API on anvil, served in-process on a random port: quote, relay, status,
-//! refusals by name, the loss hold and budget, health, metrics and the ledger's stats. Needs
-//! `anvil` on `PATH`.
+//! refusals by name, debts and their repayment, per-IP limits, health, metrics and the
+//! ledger's stats. Needs `anvil` on `PATH`.
 
 #![allow(dead_code, unused_imports)]
 
@@ -16,7 +16,6 @@ use std::{
 };
 
 use relayer::{
-    config::Budget,
     http::{
         serve,
         Limits,
@@ -83,6 +82,16 @@ impl Server {
     /// `path`'s status and body, JSON or text: a POST of `body` when given, else a GET;
     /// `/metrics` on its own listener.
     async fn call(&self, path: &str, body: Option<Value>) -> (u16, Value) {
+        self.call_from(path, body, None).await
+    }
+
+    /// [`Self::call`] from the client `ip`, named in `X-Forwarded-For` when given.
+    async fn call_from(
+        &self,
+        path: &str,
+        body: Option<Value>,
+        ip: Option<&str>,
+    ) -> (u16, Value) {
         let base = if path == "/metrics" {
             &self.metrics
         } else {
@@ -92,6 +101,10 @@ impl Server {
         let request = match body {
             Some(body) => http.post(url).json(&body),
             None => http.get(url),
+        };
+        let request = match ip {
+            Some(ip) => request.header("x-forwarded-for", format!("9.9.9.9, {ip}")),
+            None => request,
         };
         let response = request.send().await.unwrap();
         let headers = response.headers();
@@ -106,7 +119,19 @@ impl Server {
 
     /// `request` relayed: the status and body answered.
     async fn relay(&self, request: &Request) -> (u16, Value) {
-        self.call("/v1/relay", Some(wire(request))).await
+        self.relay_from(request, None).await
+    }
+
+    /// `request` relayed from the client `ip`.
+    async fn relay_from(&self, request: &Request, ip: Option<&str>) -> (u16, Value) {
+        self.call_from("/v1/relay", Some(wire(request)), ip).await
+    }
+
+    /// Mines `receipt_lag_blocks` and ticks: charged rows are dropped.
+    async fn past_lag(&self, o: &Onboarding) {
+        let lag = o.config().receipt_lag_blocks;
+        o.owner.anvil_mine(Some(lag), None).await.unwrap();
+        self.service.tick().await;
     }
 
     /// Ticks and mines until request `id` is `status`.
@@ -127,7 +152,18 @@ impl Server {
     /// mined: it lands with no refund. Its loss: gas, plus the value fronted unless
     /// it reverted.
     async fn unrefunded(&self, o: &Onboarding, planted: &str) -> U256 {
-        let (code, accepted) = self.relay(&o.request_for(&o.onboarding()).await).await;
+        self.unrefunded_from(o, planted, None).await
+    }
+
+    /// [`Self::unrefunded`] from the client `ip`.
+    async fn unrefunded_from(
+        &self,
+        o: &Onboarding,
+        planted: &str,
+        ip: Option<&str>,
+    ) -> U256 {
+        let request = o.request_for(&o.onboarding()).await;
+        let (code, accepted) = self.relay_from(&request, ip).await;
         assert_eq!(code, 202, "{accepted}");
         o.owner.anvil_set_auto_mine(false).await.unwrap();
         self.service.tick().await;
@@ -150,6 +186,11 @@ impl Server {
         let line = metrics.lines().find(|l| l.starts_with(&name)).unwrap();
         line.rsplit(' ').next().unwrap().parse().unwrap()
     }
+}
+
+/// `body`'s wei amount `field`.
+fn wei(body: &Value, field: &str) -> U256 {
+    body[field].as_str().unwrap().parse().unwrap()
 }
 
 /// `request` as JSON; a quote ignores its `gasLimit`.
@@ -186,6 +227,10 @@ async fn an_onboarding_relayed_over_http_lands_and_is_counted() {
     let (code, quote) = s.call("/v1/quote", Some(wire(&request))).await;
     assert_eq!(code, 200, "{quote}");
     assert_eq!(quote["relayer"], json!(o.relayer_address));
+    assert_eq!(
+        (&quote["surcharge"], &quote["debt"]),
+        (&json!("0"), &json!("0"))
+    );
     assert!(
         quote["minRefund"]
             .as_str()
@@ -199,6 +244,7 @@ async fn an_onboarding_relayed_over_http_lands_and_is_counted() {
     let (code, low) = s.call("/v1/relay", Some(low)).await;
     assert_eq!((code, name(&low)), (400, "GasLimitTooLow"), "{low}");
     assert!(low["error"]["args"]["required"].as_u64().unwrap() > 50_000);
+    // No X-Forwarded-For: per-IP limits are off.
     let (code, accepted) = s.relay(&request).await;
     assert_eq!((code, &accepted["status"]), (202, &json!("queued")));
     let done = s.settle(&o, &accepted["id"], "included").await;
@@ -210,13 +256,19 @@ async fn an_onboarding_relayed_over_http_lands_and_is_counted() {
     );
     o.assert_onboarded(o.refund()).await;
 
-    let stats = stats(&path, &o.config()).unwrap();
-    let shown = "requests      included 1\n\
-                 held          0\n\
-                 lost          0 wei\n\
-                 pending       0\n";
+    let stats = stats(&path).unwrap();
+    let (spent, repaid) = (cost(&o, &done).await, o.refund() - o.value);
+    let shown = format!(
+        "requests      included 1\n\
+         pending       0\n\
+         debt          0 wei\n\
+         spent         {spent} wei\n\
+         repaid        {repaid} wei\n"
+    );
     assert_eq!(stats.to_string(), shown);
-    let json = json!({"requests": {"included": 1}, "held": 0, "lost": "0", "pending": 0});
+    let (spent, repaid) = (spent.to_string(), repaid.to_string());
+    let json = json!({"requests": {"included": 1}, "pending": 0, "debt": "0",
+                      "spent": spent, "repaid": repaid});
     assert_eq!(stats.json(), json);
 
     let noncanonical = json!({"wallet": o.wallet, "data": "0x00", "gasLimit": GAS_LIMIT});
@@ -230,7 +282,7 @@ async fn an_onboarding_relayed_over_http_lands_and_is_counted() {
     assert_eq!(s.gauge("oldest_in_flight_seconds").await, 0.0);
     assert!(s.gauge("since_last_tick_seconds").await < 5.0);
     assert!(s.gauge("key_balance_wei").await > 0.0);
-    assert!(s.gauge("budget_left_wei").await > 0.0);
+    assert_eq!(s.gauge("debt_wei").await, 0.0);
     assert_eq!(s.call("/nowhere", None).await.0, 404);
     let main_port = reqwest::get(format!("{}/metrics", s.url)).await.unwrap();
     assert_eq!(main_port.status(), 404, "/metrics on the API's port");
@@ -308,6 +360,19 @@ async fn refusals_carry_their_decoded_names() {
     assert_eq!(quoted, relayed);
     assert_eq!((code, name(&quoted)), (400, "ValueTooHigh"), "{quoted}");
     assert_eq!(quoted["error"]["args"]["max"], max.to_string());
+    let unsponsored = Config {
+        sponsor_onboarding: false,
+        ..o.config()
+    };
+    let l1 = Server::start(&o, unsponsored, &db("unsponsored"), every).await;
+    let (code, quoted) = l1.call("/v1/quote", Some(wire(&unclaimed))).await;
+    let (_, relayed) = l1.relay(&unclaimed).await;
+    assert_eq!(quoted, relayed);
+    assert_eq!(
+        (code, name(&quoted)),
+        (400, "OnboardingUnsponsored"),
+        "{quoted}"
+    );
     let newer = Server::start(&o, unsupported, &db("newer"), every).await;
     let (code, release) = newer.relay(&unclaimed).await;
     assert_eq!((code, name(&release)), (400, "UnsupportedRelease"));
@@ -316,6 +381,7 @@ async fn refusals_carry_their_decoded_names() {
     assert_eq!((code, name(&bad)), (400, "BadRequest"));
     let (_, config) = s.call("/v1/config", None).await;
     let max = config["maxGasLimit"].as_u64().unwrap();
+    assert_eq!(config["feePercent"], 10);
     assert_eq!(config["maxTransactionBytes"], 131_072);
     assert_eq!(config["registry"], json!(o.stack.wallet_registry));
     assert_eq!(config["queueWaitSeconds"], o.config().queue_wait.as_secs());
@@ -420,75 +486,106 @@ async fn a_half_sent_request_holds_no_shutdown() {
     drop((half, headless));
 }
 
-/// An identity whose send lost the relayer gas is `IdentityHeld` until `loss_hold`
-/// has passed, while others relay; once identities' losses, counted whole, leave less of
-/// the global budget than a request's worst loss, that request is `OverBudget`.
+/// A loss is its identity's debt. With no wallet yet, its quote names the debt and a
+/// surcharge while the ledger is short, and its next onboarding, its refund covering
+/// both, repays it; the ledger counts what each send spent and was repaid. An identity
+/// with a wallet and a debt is `DebtOwed` for a sign-in.
 #[tokio::test]
-async fn a_loss_holds_its_identity_and_the_global_budget_bounds_the_next() {
-    let (mut o, path) = (Onboarding::new(true).await, db("budgets"));
-    // A request's worst loss is its value and its gas at the head's cap, far under R.
-    // Over one worst loss and a reverted send's gas, under two with a mined send's loss.
-    let budget = o.value + o.value / U256::from(2);
+async fn a_loss_is_owed_until_an_onboarding_repays_it() {
+    let (o, path) = (Onboarding::new(true).await, db("debt"));
+    let s = Server::start(&o, o.config(), &path, Duration::from_secs(3600)).await;
+    let first = s.unrefunded(&o, "60006000fd").await; // REVERT: mined, status 0
+    s.past_lag(&o).await;
+    o.set_code(o.wallet, "").await; // its batch reverted: the wallet was not created
+    assert_eq!(s.gauge("debt_wei").await, f64::from(first));
+    let request = o.request_for(&o.onboarding()).await;
+    let (code, quote) = s.call("/v1/quote", Some(wire(&request))).await;
+    assert_eq!(code, 200, "{quote}");
+    assert_eq!(wei(&quote, "debt"), first);
+    let surcharge = wei(&quote, "minRefund") * U256::from(10) / U256::from(100);
+    assert_eq!(wei(&quote, "surcharge"), surcharge);
+    let short = o.request_for(&o.batch(o.repay(o.value + first))).await;
+    let (code, low) = s.relay(&short).await;
+    assert_eq!((code, name(&low)), (400, "RefundTooLow"), "{low}");
+    assert!(
+        wei(&low["error"]["args"], "required") > o.value + first,
+        "{low}"
+    );
+    let (code, accepted) = s.relay(&request).await;
+    assert_eq!(code, 202, "{accepted}");
+    let done = s.settle(&o, &accepted["id"], "included").await;
+    assert_eq!(done["reverted"], false, "{done}");
+    let stats = stats(&path).unwrap();
+    let spent = first + cost(&o, &done).await;
+    assert_eq!(
+        (stats.debt, stats.spent, stats.repaid),
+        (U256::ZERO, spent, o.refund() - o.value)
+    );
+    s.past_lag(&o).await;
+    let ledger = rusqlite::Connection::open(&path).unwrap();
+    ledger
+        .execute("UPDATE nodes SET debt = ?1", [first.to_be_bytes::<32>()])
+        .unwrap();
+    let login = o.login(&key_of(&PrivateKeySigner::random()), 2);
+    let signing_in = o.request_for(&[login, o.repay(o.refund())]).await;
+    let (code, owed) = s.relay(&signing_in).await;
+    assert_eq!((code, name(&owed)), (402, "DebtOwed"), "{owed}");
+    assert_eq!(owed["error"]["args"]["debt"], first.to_string());
+}
+
+/// A repay that does not repay, here an onboarding of an identity with a debt that
+/// reverts, ends the identity's sponsorship.
+#[tokio::test]
+async fn a_failed_repay_ends_the_identitys_sponsorship() {
+    let (o, path) = (Onboarding::new(true).await, db("repay-failed"));
+    let s = Server::start(&o, o.config(), &path, Duration::from_secs(3600)).await;
+    for _ in 0..2 {
+        s.unrefunded(&o, "60006000fd").await;
+        s.past_lag(&o).await;
+        o.set_code(o.wallet, "").await;
+    }
+    let (code, refused) = s.relay(&o.request_for(&o.onboarding()).await).await;
+    assert_eq!((code, name(&refused)), (403, "RepayFailed"), "{refused}");
+}
+
+/// With per-IP limits on, a relay names its client in `X-Forwarded-For` or is
+/// refused. A batch that does not repay holds its client's IP: identities that never
+/// repaid are `ClientHeld` from it, while other IPs, and an identity that repaid, are
+/// served.
+#[tokio::test]
+async fn per_ip_limits_hold_a_client_whose_batch_did_not_repay() {
+    let (mut o, path) = (Onboarding::new(true).await, db("per-ip"));
     let config = Config {
-        global_budget: Budget {
-            wei: budget,
-            window: Duration::from_secs(3600),
-        },
+        per_ip: Some(relayer::config::PER_IP_GAS.parse().unwrap()),
         ..o.config()
     };
-    let s = Server::start(&o, config.clone(), &path, Duration::from_secs(3600)).await;
-    let first = s.unrefunded(&o, "60006000fd").await; // REVERT: mined, status 0
-    o.set_code(o.wallet, "").await; // its batch reverted: the wallet was not created
-    let again = o
-        .request_for(&o.batch(o.repay(o.refund() + U256::ONE)))
-        .await;
-    let (code, held) = s.relay(&again).await;
-    assert_eq!((code, name(&held)), (429, "IdentityHeld"), "{held}");
-    let ledger = rusqlite::Connection::open(&path).unwrap();
-    let at: u64 = ledger
-        .query_row("SELECT at FROM identities", [], |r| r.get(0))
-        .unwrap();
-    let until = at + config.loss_hold.as_secs();
-    assert_eq!(held["error"]["args"]["until"], until, "{held}");
+    let s = Server::start(&o, config, &path, Duration::from_secs(3600)).await;
+    let (a, b) = (Some("203.0.113.7"), Some("198.51.100.4"));
+    let (code, unnamed) = s.relay(&o.request_for(&o.onboarding()).await).await;
+    assert_eq!((code, name(&unnamed)), (400, "BadRequest"), "{unnamed}");
     o.other_identity(1).await;
-    // Accepted within the global budget; STOP: mined, status 1, its value lost too.
-    let second = s.unrefunded(&o, "00").await;
+    let (code, accepted) = s.relay_from(&o.request_for(&o.onboarding()).await, b).await;
+    assert_eq!(code, 202, "{accepted}");
+    s.settle(&o, &accepted["id"], "included").await;
     o.other_identity(2).await;
-    let (code, over) = s.relay(&o.request_for(&o.onboarding()).await).await;
-    assert_eq!((code, name(&over)), (503, "OverBudget"), "{over}");
-    let left = budget - first - second;
-    assert_eq!(over["error"]["args"]["left"], left.to_string());
-    let worst = over["error"]["args"]["worst"].as_str().unwrap();
-    let worst = worst.parse::<U256>().unwrap();
-    assert!(worst > left && worst > o.value, "{over}");
-    assert_eq!(s.gauge("paused").await, 0.0);
-    assert_eq!(s.gauge("budget_left_wei").await, f64::from(left));
-    let stats = stats(&path, &config).unwrap();
-    let requests = [("included".to_owned(), 1), ("reverted".to_owned(), 1)];
-    assert_eq!(stats.requests, BTreeMap::from(requests));
-    assert_eq!(
-        (stats.held, stats.lost),
-        (2, first + second),
-        "not charged its loss"
-    );
-    // Past the budget's window both still hold their identities; past the hold, the
-    // rows go: nothing is held or counted.
-    let back = |secs: u64| {
-        let sql = format!("UPDATE identities SET at = at - {secs}");
-        ledger.execute(&sql, []).unwrap();
-    };
-    let (hold, window) = (
-        config.loss_hold.as_secs(),
-        config.global_budget.window.as_secs(),
-    );
-    back(window + 1);
-    s.service.tick().await;
-    let held = relayer::stats::stats(&path, &config).unwrap().held;
-    assert_eq!(held, 2, "held only for the budget's window");
-    back(hold - window - 1);
-    s.service.tick().await;
-    let after = relayer::stats::stats(&path, &config).unwrap();
-    assert_eq!((after.held, after.lost), (0, U256::ZERO), "{after:?}");
+    s.unrefunded_from(&o, "60006000fd", a).await;
+    o.set_code(o.wallet, "").await;
+    s.past_lag(&o).await;
+    let ledger = rusqlite::Connection::open(&path).unwrap();
+    let until: u64 = ledger
+        .query_row("SELECT until FROM ip_holds", [], |r| r.get(0))
+        .unwrap();
+    let request = o.request_for(&o.onboarding()).await;
+    let held = s.relay_from(&request, a).await;
+    assert_eq!((held.0, name(&held.1)), (429, "ClientHeld"), "{}", held.1);
+    assert_eq!(held.1["error"]["args"]["until"], until);
+    assert_eq!(s.relay_from(&request, b).await.0, 202, "held from B");
+    // Had identity 2 repaid a batch, A would serve it: B's request dropped, its node
+    // marked repaid.
+    ledger.execute("DELETE FROM identities", []).unwrap();
+    ledger.execute("UPDATE nodes SET repaid = 1", []).unwrap();
+    let (code, served) = s.relay_from(&request, a).await;
+    assert_eq!(code, 202, "{served}");
 }
 
 /// A browser's preflight of a relay is answered for any origin.

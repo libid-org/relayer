@@ -108,6 +108,15 @@ impl Onboarding {
         }
     }
 
+    /// `gas_limit`, or the limit a `GasLimitTooLow` of `data` at it requires: below
+    /// quorum the quote does not price the session rules' check.
+    async fn priced(&self, data: &Bytes, gas_limit: u64) -> u64 {
+        match self.check_at(data, gas_limit).await {
+            Err(Refusal::GasLimitTooLow { required }) => required,
+            _ => gas_limit,
+        }
+    }
+
     /// The relayer's check of `data` at `gas_limit`, without sending.
     async fn check_at(&self, data: &Bytes, gas_limit: u64) -> Result<Checked, Refusal> {
         let request = self.request_at(data, gas_limit).await;
@@ -293,11 +302,14 @@ async fn the_create_path_lands_at_the_relay_time_limit() {
     let got = slot(1).await.unwrap();
     let last = *q.call_gas.last().unwrap();
     assert!(got >= U256::from(last), "it got less than its floor");
-    // The batch again, on the wallet it created: its link no longer signs it in.
+    // The batch again, on the wallet it created, by a key with no session there: its
+    // link no longer signs it in.
+    let stranger = PrivateKeySigner::random();
+    let again = Batch(b.0.clone(), b.1, vec![&stranger], None);
     let draft = Draft {
         wallet: o.wallet,
         create: None,
-        data: o.authorize(&b, None).await,
+        data: o.authorize(&again, None).await,
     };
     let refused = draft.quote(&o.relayer, &o.config()).await.err();
     let no_sign_in = matches!(refused, Some(Refusal::SignInMissing));
@@ -306,8 +318,8 @@ async fn the_create_path_lands_at_the_relay_time_limit() {
 
 /// An existing wallet signing in: two admin signers at quorum are quoted at least
 /// their run's limit, and they and one signer each land at their quoted limit. Below
-/// quorum, a native refund's first spend and an ERC-20 transfer's carry no login and
-/// are refused.
+/// quorum, with no login, a native refund alone, a repay batch, and an ERC-20 transfer
+/// with its refund, a session batch, are signed by live sessions alone and land.
 #[tokio::test]
 async fn session_batches_are_quoted_within_the_gas_margin() {
     let o = Onboarding::new(true).await;
@@ -360,17 +372,17 @@ async fn session_batches_are_quoted_within_the_gas_margin() {
     assert!(r >= q.min_refund, "the fixture underpays");
     let data = o.authorize(&one, Some(&q.call_gas)).await;
     o.send(&o.request_at(&data, q.gas_limit).await).await;
-    // Below quorum a call of the wallet is an admin operation, so no login: no batch
-    // is paid for.
+    // Below quorum a call of the wallet is an admin operation, so no login.
     let below = |calls, k, proofs| Batch(calls, U256::ZERO, vec![k], Some(proofs));
     let cases = [
         below(vec![o.repay(r)], &k3, vec![refund.clone()]),
         below(calls, &k4, vec![to_token, refund]),
     ];
     for b in &cases {
-        let refused = o.try_quote(&o.config(), b).await.err();
-        let no_sign_in = matches!(refused, Some(Refusal::SignInMissing));
-        assert!(no_sign_in, "{refused:?}");
+        let q = o.quote_with(&o.config(), b).await;
+        let data = o.authorize(b, Some(&q.call_gas)).await;
+        let limit = o.priced(&data, q.gas_limit).await;
+        o.send(&o.request_at(&data, limit).await).await;
     }
     // A refund drafted at 0 and signed at R: the quote covers sending value.
     let at_quorum = |calls| Batch(o.signing_in(4, calls), o.value, vec![&o.k], None);
@@ -600,10 +612,10 @@ async fn an_existing_wallet_relays_and_a_skipped_refund_costs_gas_and_value() {
         .relay(&o.request_at(&data, q.gas_limit).await)
         .await
         .unwrap();
-    let (before, held, left) = (
+    let (before, held, debt) = (
         o.owner.get_balance(o.relayer_address).await.unwrap(),
         o.owner.get_balance(o.wallet).await.unwrap(),
-        r.budget_left().unwrap(),
+        r.debt().unwrap(),
     );
     o.owner.anvil_set_auto_mine(false).await.unwrap();
     r.tick().await.unwrap();
@@ -620,7 +632,7 @@ async fn an_existing_wallet_relays_and_a_skipped_refund_costs_gas_and_value() {
     let lost = gas + o.value;
     assert_eq!(before - after, lost, "not the send's gas and value");
     r.tick().await.unwrap();
-    assert_eq!(left - r.budget_left().unwrap(), lost, "not charged them");
+    assert_eq!(r.debt().unwrap() - debt, lost, "not charged them");
     assert_eq!(
         o.owner.get_balance(o.wallet).await.unwrap(),
         held + o.value,
@@ -679,15 +691,18 @@ async fn a_high_tip_is_quoted_at_most_a_sends_cap() {
     assert_eq!(q.max_fee_per_gas, grow(15), "not at the floor");
 }
 
-/// An existing wallet's batch without a login is refused, quoted or relayed. Signed in
-/// again in its own batch by a live session, the login addressed to `address(0)`, the
-/// wallet itself, adds the new key's session and the batch lands.
+/// An existing wallet's batch without a login, signed by a key with no session there,
+/// is refused, quoted or relayed; signed by its live session it is a repay batch,
+/// above whose gas cap it is `GasLimitTooHigh`. Signed in again in its own batch by a
+/// live session, the login addressed to `address(0)`, the wallet itself, adds the new
+/// key's session and the batch lands.
 #[tokio::test]
-async fn an_existing_wallet_is_relayed_only_signing_in_again() {
+async fn an_existing_wallet_is_relayed_signing_in_again_or_by_a_live_session() {
     let o = Onboarding::new(true).await;
     o.land(&o.sign(&o.onboarding()).await, o.value).await;
     let refund = o.repay(o.value + U256::from(CLAIMED / 100));
-    let plain = Batch(vec![refund.clone()], U256::ZERO, vec![&o.k], None);
+    let stranger = PrivateKeySigner::random();
+    let plain = Batch(vec![refund.clone()], U256::ZERO, vec![&stranger], None);
     let refused = o.try_quote(&o.config(), &plain).await.err();
     assert!(
         matches!(refused, Some(Refusal::SignInMissing)),
@@ -699,6 +714,12 @@ async fn an_existing_wallet_is_relayed_only_signing_in_again() {
         matches!(refused, Some(Refusal::SignInMissing)),
         "{refused:?}"
     );
+    let live = Batch(vec![refund.clone()], U256::ZERO, vec![&o.k], None);
+    let data = o.authorize(&live, Some(&[CALL_GAS])).await;
+    let refused = o.check_at(&data, GAS_LIMIT).await.err();
+    let max = o.config().repay_gas_limit;
+    let capped = matches!(refused, Some(Refusal::GasLimitTooHigh { max: m }) if m == max);
+    assert!(capped, "{refused:?}");
     let fresh = key_of(&PrivateKeySigner::random());
     let login = Execution {
         target: Address::ZERO,
@@ -778,4 +799,91 @@ async fn floors_are_at_most_the_run_and_the_run_past_8_calls() {
     let b = Batch(o.signing_in(2, calls), o.value, vec![&o.k], None);
     let (q, run) = quoted(&b).await;
     assert_eq!(q.call_gas, vec![run; 9]);
+}
+
+/// A session batch of an identity that owes a debt is `DebtOwed`, and its quote shows
+/// the debt. A repay batch, refund calls alone, whose refund covers its gas and the
+/// debt, clears it; then the identity's session batches are sponsored until its window
+/// of their gas is full.
+#[tokio::test]
+async fn a_debt_is_repaid_before_session_batches_fill_their_window() {
+    let o = Onboarding::new(true).await;
+    let ([_, k3, k4], token, leaves) = o.sessions().await;
+    let proof = |max: u128, leaf| CallProof {
+        maxValue: U256::from(max),
+        proof: vec![leaf],
+    };
+    let (refund, to_token) = (proof(CLAIMED, leaves[1]), proof(0, leaves[0]));
+    let transfer = transferCall::new((o.relayer_address, U256::ONE)).abi_encode();
+    let r = U256::from(CLAIMED / 100);
+    let below = |calls, k, proofs| Batch(calls, U256::ZERO, vec![k], Some(proofs));
+    let repay = below(vec![o.repay(r)], &k3, vec![refund.clone()]);
+    let session = || {
+        let calls = vec![call(token, U256::ZERO, transfer.clone()), o.repay(r)];
+        below(calls, &k4, vec![to_token.clone(), refund.clone()])
+    };
+    let priced = async |b: &Batch<'_>| {
+        let q = o.quote_with(&o.config(), b).await;
+        let data = o.authorize(b, Some(&q.call_gas)).await;
+        let limit = o.priced(&data, q.gas_limit).await;
+        Quote {
+            gas_limit: limit,
+            ..q
+        }
+    };
+    let (qr, qs) = (priced(&repay).await, priced(&session()).await);
+    let config = Config {
+        per_node: format!("{}/1h", qr.gas_limit + qs.gas_limit)
+            .parse()
+            .unwrap(),
+        session_gas_limit: qs.gas_limit,
+        repay_gas_limit: qr.gas_limit,
+        ..o.config()
+    };
+    let path = db("debt");
+    let rel = Relayer::start(o.relayer.clone(), config, &path)
+        .await
+        .unwrap();
+    let debt = U256::from(CLAIMED / 1000);
+    let ledger = rusqlite::Connection::open(&path).unwrap();
+    let (platform, id_node) = (o.create.platform_id, o.create.id_node);
+    ledger
+        .execute(
+            "INSERT INTO nodes (platform, id_node, debt) VALUES (?1, ?2, ?3)",
+            (&platform[..], &id_node[..], debt.to_be_bytes::<32>()),
+        )
+        .unwrap();
+    let draft = Draft {
+        wallet: o.wallet,
+        create: None,
+        data: o.authorize(&session(), None).await,
+    };
+    let quoted = rel.quote(&draft).await.unwrap();
+    assert_eq!((quoted.debt, quoted.surcharge), (debt, U256::ZERO));
+    let relay = async |b: &Batch<'_>, q: &Quote| {
+        let data = o.authorize(b, Some(&q.call_gas)).await;
+        rel.relay(&o.request_at(&data, q.gas_limit).await).await
+    };
+    let owed = relay(&session(), &qs).await;
+    assert!(
+        matches!(owed, Err(Refusal::DebtOwed { debt: d }) if d == debt),
+        "{owed:?}"
+    );
+    // Past its row's lag, the identity sends its next batch.
+    let landed = async |id| {
+        o.settle(&rel, id, included).await;
+        let lag = o.config().receipt_lag_blocks;
+        o.owner.anvil_mine(Some(lag), None).await.unwrap();
+        rel.tick().await.unwrap();
+    };
+    landed(relay(&repay, &qr).await.unwrap()).await;
+    assert_eq!(rel.debt().unwrap(), U256::ZERO, "the repay left a debt");
+    landed(relay(&session(), &qs).await.unwrap()).await;
+    let full = relay(&session(), &qs).await;
+    let Err(Refusal::WindowFull { until }) = full else {
+        panic!("{full:?}")
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now = now.unwrap().as_secs();
+    assert!(until > now && until % 3600 == 0, "{until}");
 }

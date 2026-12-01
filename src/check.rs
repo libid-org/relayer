@@ -1,5 +1,6 @@
 //! The relayer's own preconditions on a request, checked before it sends:
-//! canonical data, the refund, the target, the deadline and the gas limit.
+//! canonical data, the refund, the target, what kind of batch it is, the deadline
+//! and the gas limit.
 
 use std::fmt::Display;
 
@@ -68,6 +69,76 @@ const DEADLINE_SLACK: u32 = 2;
 /// A wallet's genesis identity, `(platformId, idNode)`: what a loss is charged to.
 pub type Identity = (B256, B256);
 
+/// What the relayer pays for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A batch that signs its wallet in; `onboarding` when the wallet has no code.
+    SignIn {
+        /// The batch creates its wallet.
+        onboarding: bool,
+    },
+    /// A batch of an existing wallet signed only by sessions live at its `at`.
+    Session,
+    /// A session batch of refund calls only.
+    Repay,
+}
+
+impl Kind {
+    /// Whether the batch may repay its identity's debt.
+    pub(crate) fn repays(self) -> bool {
+        matches!(self, Self::Repay | Self::SignIn { onboarding: true })
+    }
+
+    /// Whether its gas counts in its identity's windows.
+    pub(crate) fn windowed(self) -> bool {
+        matches!(self, Self::Session | Self::Repay)
+    }
+
+    /// The highest gas limit of its kind.
+    pub(crate) fn max_gas(self, config: &Config) -> u64 {
+        match self {
+            Self::SignIn { .. } => config.max_gas_limit,
+            Self::Session => config.session_gas_limit,
+            Self::Repay => config.repay_gas_limit,
+        }
+    }
+}
+
+/// What the relayer asks of an identity beside the gas: its debt, and a surcharge
+/// while the ledger's losses exceed its repayments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Terms {
+    /// The identity's losses not yet repaid.
+    pub debt: U256,
+    /// A repay batch of the identity failed: it is not sponsored again.
+    pub repay_failed: bool,
+    /// The ledger's spent is above its repaid.
+    pub surcharging: bool,
+}
+
+impl Terms {
+    /// The surcharge on `price`: `fee_percent` of it while surcharging, else 0.
+    pub(crate) fn surcharge(&self, price: U256, config: &Config) -> U256 {
+        match self.surcharging {
+            true => price * U256::from(config.fee_percent) / U256::from(100),
+            false => U256::ZERO,
+        }
+    }
+
+    /// `RepayFailed` for an identity whose repay failed; `DebtOwed` for one with a
+    /// debt, unless `kind` may repay it.
+    #[allow(clippy::result_large_err)] // the `Refusal` that its callers return
+    pub(crate) fn admit(&self, kind: Kind) -> Result<(), Refusal> {
+        if self.repay_failed {
+            return Err(Refusal::RepayFailed);
+        }
+        if !self.debt.is_zero() && !kind.repays() {
+            return Err(Refusal::DebtOwed { debt: self.debt });
+        }
+        Ok(())
+    }
+}
+
 /// A signed batch to relay. Its `value` is the one `data` carries.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,8 +165,12 @@ pub struct Checked {
     pub(crate) l1_fee_bound: U256,
     /// The wallet's genesis identity.
     pub(crate) identity: Identity,
-    /// What a send costs at most at the head's cap, its value included.
-    pub(crate) worst: U256,
+    /// What the relayer pays for.
+    pub(crate) kind: Kind,
+    /// The identity's debt the refund repays.
+    pub(crate) owed: U256,
+    /// The surcharge the refund pays.
+    pub(crate) surcharge: U256,
 }
 
 /// Why a request is not sent.
@@ -105,10 +180,14 @@ pub enum Refusal {
     NoncanonicalData,
     /// No top-level `Execution(relayer, R, "")` in the batch.
     RefundMissing,
-    /// The batch carries no sign-in: a top-level `addSessionByLogin` of the wallet, or
-    /// its `linkIdentity` while it never had a session.
+    /// The batch carries no sign-in, a top-level `addSessionByLogin` of the wallet or
+    /// its `linkIdentity` while it never had a session, and is not a batch of an
+    /// existing wallet signed only by sessions live at its `at`.
     SignInMissing,
-    /// `R - value` does not cover the gas and L1 fee bound.
+    /// The batch creates its wallet on a chain that sponsors no onboarding.
+    OnboardingUnsponsored,
+    /// `R - value` does not cover the gas and L1 fee bound, with the identity's debt
+    /// and the surcharge.
     RefundTooLow {
         /// The batch's refund.
         refund: U256,
@@ -158,14 +237,6 @@ pub enum Refusal {
         /// The revert data.
         data: Bytes,
     },
-    /// The request's worst loss, its value in full, is above what is left of the global
-    /// loss budget.
-    OverBudget {
-        /// The request's worst loss.
-        worst: U256,
-        /// What is left of the global loss budget.
-        left: U256,
-    },
     /// The relayer's balance at its send does not cover its worst cost and value.
     RelayerUnderfunded {
         /// The balance at the pinned block.
@@ -178,9 +249,21 @@ pub enum Refusal {
         /// The request in flight.
         id: B256,
     },
-    /// A batch of the wallet's genesis identity cost the relayer a loss.
-    IdentityHeld {
-        /// When the identity is served again, in unix seconds.
+    /// The identity owes losses, and the batch is not one that repays them.
+    DebtOwed {
+        /// The identity's debt, in wei.
+        debt: U256,
+    },
+    /// A repay batch of the identity failed: it is not sponsored again.
+    RepayFailed,
+    /// A window of the identity's or the client's sponsored gas is full.
+    WindowFull {
+        /// When the window ends, in unix seconds.
+        until: u64,
+    },
+    /// A batch from the client's IP did not repay, and the identity never repaid one.
+    ClientHeld {
+        /// When the hold ends, in unix seconds.
         until: u64,
     },
     /// Sending paused, for any reason `Relayer::paused` names.
@@ -196,6 +279,7 @@ impl Refusal {
             Self::NoncanonicalData => "NoncanonicalData",
             Self::RefundMissing => "RefundMissing",
             Self::SignInMissing => "SignInMissing",
+            Self::OnboardingUnsponsored => "OnboardingUnsponsored",
             Self::RefundTooLow { .. } => "RefundTooLow",
             Self::GasLimitTooLow { .. } => "GasLimitTooLow",
             Self::GasLimitTooHigh { .. } => "GasLimitTooHigh",
@@ -206,10 +290,12 @@ impl Refusal {
             Self::Expired => "Expired",
             Self::DeadlineTooFar { .. } => "DeadlineTooFar",
             Self::Reverted { .. } => "Reverted",
-            Self::OverBudget { .. } => "OverBudget",
             Self::RelayerUnderfunded { .. } => "RelayerUnderfunded",
             Self::IdentityBusy { .. } => "IdentityBusy",
-            Self::IdentityHeld { .. } => "IdentityHeld",
+            Self::DebtOwed { .. } => "DebtOwed",
+            Self::RepayFailed => "RepayFailed",
+            Self::WindowFull { .. } => "WindowFull",
+            Self::ClientHeld { .. } => "ClientHeld",
             Self::Paused => "Paused",
             Self::Node(_) => "Node",
         }
@@ -217,14 +303,25 @@ impl Refusal {
 }
 
 impl Request {
-    /// Check this request against `config` on the chain `provider` reads, and set
-    /// its gas limit from its simulation.
+    /// [`Self::check_with`] an identity that owes nothing, with no surcharge.
     pub async fn check<P: Provider>(
         &self,
         provider: &P,
         config: &Config,
     ) -> Result<Checked, Refusal> {
-        under_max(self.gas_limit, config)?;
+        self.check_with(provider, config, |_| Ok(Terms::default()))
+            .await
+    }
+
+    /// Check this request against `config` on the chain `provider` reads, and its
+    /// identity's `terms`, and set its gas limit from its simulation.
+    pub async fn check_with<P: Provider>(
+        &self,
+        provider: &P,
+        config: &Config,
+        terms: impl FnOnce(Identity) -> Result<Terms, String>,
+    ) -> Result<Checked, Refusal> {
+        under_max(self.gas_limit, config.max_gas_limit)?;
         let (message, authorization, executions) =
             decode(&self.data).ok_or(Refusal::NoncanonicalData)?;
         under_max_value(message.value, config)?;
@@ -234,16 +331,16 @@ impl Request {
         let refund = refund(&executions, config.relayer).ok_or(Refusal::RefundMissing)?;
         let call = target(provider, config, wallet, create, &self.data, value);
         let identity = genesis(provider, wallet, create);
-        let signed_in = signed_in(provider, wallet, &executions);
-        // The target refuses before the sign-in.
+        let parts = (&message, &authorization, &executions[..]);
+        let kind = kind(provider, config, wallet, parts);
+        // The target refuses before the kind.
         let target = async {
-            let (call, identity, signed_in) = tokio::join!(call, identity, signed_in);
+            let (call, identity, kind) = tokio::join!(call, identity, kind);
             let call = call?;
-            signed_in?;
-            Ok((call, identity?))
+            Ok((call, kind?, identity?))
         };
-        // Only the target and the sign-in refuse for the request; the rest fail as the node.
-        let (header, (call, identity), tip, l1_fee_bound) = tokio::try_join!(
+        // Only the target and the kind refuse for the request; the rest fail as the node.
+        let (header, (call, kind, identity), tip, l1_fee_bound) = tokio::try_join!(
             gas::latest(provider),
             target,
             gas::tip(provider, config.tip_percentile),
@@ -263,10 +360,15 @@ impl Request {
         if deadline > max {
             return Err(Refusal::DeadlineTooFar { max });
         }
+        under_max(self.gas_limit, kind.max_gas(config))?;
+        let terms = terms(identity).map_err(Refusal::Node)?;
+        terms.admit(kind)?;
         let head = gas::Head::of(config, &header)?;
         let cost = gas::cost(self.gas_limit, head.floor, l1_fee_bound);
-        let Some(net) = refund.checked_sub(value).filter(|net| *net >= cost) else {
-            let required = value.saturating_add(cost);
+        let (owed, surcharge) = (terms.debt, terms.surcharge(cost, config));
+        let due = cost.saturating_add(owed).saturating_add(surcharge);
+        let Some(net) = refund.checked_sub(value).filter(|net| *net >= due) else {
+            let required = value.saturating_add(due);
             return Err(Refusal::RefundTooLow { refund, required });
         };
         let floors = floors(&message);
@@ -286,8 +388,9 @@ impl Request {
             priced_for,
             fillable,
         )?;
-        // The fee cap the refund pays for at the limit sent: at least the floor.
-        let cap = (net - l1_fee_bound) / U256::from(limit);
+        // The fee cap the rest of the refund pays for at the limit sent: at least the
+        // floor.
+        let cap = (net - owed - surcharge - l1_fee_bound) / U256::from(limit);
         let cap = u128::try_from(cap).unwrap_or(u128::MAX);
         let at_cap = |cap: u128| {
             call.clone()
@@ -299,14 +402,15 @@ impl Request {
         // Run at the cap a send uses; queued at the cap from R.
         let sent = cap.min(head.fee_bound(config));
         simulate(provider, &at_cap(sent), None, late).await?;
-        let worst = gas::cost(limit, sent, l1_fee_bound) + value;
         let tx = at_cap(cap);
         Ok(Checked {
             tx,
             net,
             l1_fee_bound,
             identity,
-            worst,
+            kind,
+            owed,
+            surcharge,
         })
     }
 }
@@ -325,12 +429,69 @@ fn refund(executions: &[Execution], relayer: Address) -> Option<U256> {
     refunds(executions, relayer).reduce(U256::saturating_add)
 }
 
-/// `SignInMissing` unless the batch signs its wallet in: a top-level call of the wallet,
-/// itself or `address(0)`, to `addSessionByLogin`, or to `linkIdentity` while the
-/// wallet has no code or never had a session. A login runs only on a fresh proof.
-pub(crate) async fn signed_in<P: Provider>(
+/// What the relayer pays for: a batch that signs its wallet in, unless it creates the
+/// wallet where onboarding is unsponsored; else a batch of an existing wallet whose
+/// every signature is by a session live at its `at`, a repay batch when its calls are
+/// all refunds; else `SignInMissing`.
+pub(crate) async fn kind<P: Provider>(
+    provider: &P,
+    config: &Config,
+    wallet: Address,
+    (message, authorization, executions): (
+        &ExecuteMessage,
+        &ExecuteAuthorization,
+        &[Execution],
+    ),
+) -> Result<Kind, Refusal> {
+    let new = provider.get_code_at(wallet).await.map_err(node)?.is_empty();
+    match signed_in(provider, wallet, new, executions).await {
+        Ok(()) if new && !config.sponsor_onboarding => {
+            Err(Refusal::OnboardingUnsponsored)
+        }
+        Ok(()) => Ok(Kind::SignIn { onboarding: new }),
+        Err(Refusal::SignInMissing) if !new => {
+            let at = message.at.to::<u64>();
+            if !live(provider, wallet, authorization, at).await? {
+                return Err(Refusal::SignInMissing);
+            }
+            let repays = refunds(executions, config.relayer).count() == executions.len();
+            Ok(match repays && !executions.is_empty() {
+                true => Kind::Repay,
+                false => Kind::Session,
+            })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Every one of `authorization`'s signatures, at least one, is by a session of `wallet`
+/// live now and active before `at`.
+async fn live<P: Provider>(
     provider: &P,
     wallet: Address,
+    authorization: &ExecuteAuthorization,
+    at: u64,
+) -> Result<bool, Refusal> {
+    let wallet = IWebWallet::new(wallet, provider);
+    let signatures = &authorization.signatures;
+    for signature in signatures {
+        let session = wallet.sessionOf(signature.key.clone());
+        let session = session.call().await.map_err(node)?;
+        if session.identity == B256::ZERO || session.activeAt.to::<u64>() >= at {
+            return Ok(false);
+        }
+    }
+    Ok(!signatures.is_empty())
+}
+
+/// `SignInMissing` unless the batch signs its wallet in: a top-level call of the wallet,
+/// itself or `address(0)`, to `addSessionByLogin`, or to `linkIdentity` while the
+/// wallet is `new`, with no code, or never had a session. A login runs only on a fresh
+/// proof.
+async fn signed_in<P: Provider>(
+    provider: &P,
+    wallet: Address,
+    new: bool,
     executions: &[Execution],
 ) -> Result<(), Refusal> {
     let own = executions
@@ -345,7 +506,7 @@ pub(crate) async fn signed_in<P: Provider>(
     if !calls(IWebWallet::linkIdentityCall::SELECTOR) {
         return Err(Refusal::SignInMissing);
     }
-    if provider.get_code_at(wallet).await.map_err(node)?.is_empty() {
+    if new {
         return Ok(());
     }
     let wallet = IWebWallet::new(wallet, provider);
@@ -449,10 +610,9 @@ pub(crate) fn floors(message: &ExecuteMessage) -> Vec<u64> {
     message.call_gas.iter().map(floor).collect()
 }
 
-/// `GasLimitTooHigh` above `config.max_gas_limit`.
+/// `GasLimitTooHigh` above `max`.
 #[allow(clippy::result_large_err)] // the `Refusal` that its callers return
-pub(crate) fn under_max(gas_limit: u64, config: &Config) -> Result<(), Refusal> {
-    let max = config.max_gas_limit;
+pub(crate) fn under_max(gas_limit: u64, max: u64) -> Result<(), Refusal> {
     (gas_limit <= max)
         .then_some(())
         .ok_or(Refusal::GasLimitTooHigh { max })
@@ -504,7 +664,7 @@ pub(crate) async fn target<P: Provider>(
 
 /// The genesis identity of a wallet [`target`] vouched for: `create`'s, or read from
 /// the wallet.
-async fn genesis<P: Provider>(
+pub(crate) async fn genesis<P: Provider>(
     provider: &P,
     wallet: Address,
     create: Option<Create>,

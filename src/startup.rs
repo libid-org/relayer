@@ -12,10 +12,7 @@ use alloy::{
         BlockId,
         BlockNumberOrTag,
     },
-    primitives::{
-        Address,
-        U256,
-    },
+    primitives::Address,
     providers::{
         Provider,
         ProviderBuilder,
@@ -96,8 +93,7 @@ pub async fn run(
 /// address, the factory's code, a published release, the addresses it names, its
 /// EntryPoint, and a readable operator fee. What the running relayer serves through,
 /// pausing or refusing requests, it returns as warnings: the latest release outside
-/// `supported_releases`, a balance under `min_balance`, a global budget under one
-/// request's worst loss, and the operator fee on.
+/// `supported_releases`, a balance under `min_balance`, and the operator fee on.
 pub async fn check<P: Provider>(
     provider: &P,
     config: &Config,
@@ -166,23 +162,6 @@ pub async fn check<P: Provider>(
         warnings.push(format!(
             "the signer's balance {balance} is below [limits] min_balance {floor}, so \
              sending pauses: fund {signer}"
-        ));
-    }
-    let refused = |e| format!("{e:?}");
-    let head = gas::head(provider, config).await.map_err(refused)?;
-    // The largest transaction of max_gas_limit gas: all its calldata zero bytes, at
-    // most the bytes a pool accepts.
-    let size = U256::from((config.max_gas_limit / gas::ZERO_BYTE).min(gas::MAX_TX_BYTES));
-    let l1 = gas::l1_bound(provider, config, size, head.at());
-    let l1 = l1.await.map_err(refused)?;
-    let gas = U256::from(config.max_gas_limit) * U256::from(head.fee_bound(config));
-    let worst = gas.saturating_add(l1);
-    let budget = config.global_budget.wei;
-    if budget < worst {
-        warnings.push(format!(
-            "[limits] global_budget {budget} is below one request's worst loss {worst}, \
-             max_gas_limit at max_fee_percent of the base fee plus the L1 fee bound of \
-             that much calldata, so such a request is OverBudget: raise it"
         ));
     }
     warnings.extend(operator_fee(provider, config).await?);

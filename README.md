@@ -3,7 +3,8 @@
 Sends signed `AUTHORIZED_MODE` batches of libID factory wallets, starting with
 one-transaction onboarding through `WalletFactory.createAndExecute`, and is
 repaid by a refund inside each batch. EIP-7702 accounts are refused as
-`UnknownWallet`. One relayer serves one chain with one key.
+`UnknownWallet`. One relayer serves one chain with one key. Each genesis
+identity repays its own losses before it is sponsored again.
 
 ## Run
 
@@ -16,9 +17,8 @@ relayer --config relayer.toml stats --json
 `--config` defaults to `RELAYER_CONFIG`, then `relayer.toml`. `run` stops on
 Ctrl-C or SIGTERM once requests in flight finish; a second signal exits at
 once. `stats` opens the ledger read-only and prints its rows by status, the
-identities a loss holds, what the global budget counts as lost and the losses
-not yet charged. It reads a table of at most one row per identity active in
-the last `loss_hold`, so it holds the database for milliseconds beside a
+losses not yet charged, the identities' debt, and what the relayer's sends
+spent and their refunds repaid. It holds the database for milliseconds beside a
 running relayer, whose writes wait up to 5 s for it.
 
 ## Ledger
@@ -26,28 +26,32 @@ running relayer, whose writes wait up to 5 s for it.
 `[state] db` is a SQLite file with one row per genesis identity
 (`platformId`, `idNode`): `create`'s, or the wallet's `genesisIdentity()` for
 an existing wallet, whatever its salt. The row holds the identity's request,
-its signed send and cancels, written before each broadcast, the send's worst
-cost with its value until its receipt, then what it lost. A paid row is
-dropped `receipt_lag_blocks` after its receipt, so a reorg that removes it
-has it sent again. A row with a loss from a reverted batch, a skipped
-refund or a receipt that does not parse is dropped `loss_hold` after it last
-moved; one from a landed cancel, a paid refund short of the send's cost, or
-balances unread `receipt_lag_blocks` after its receipt, and any other failed
-one, after the global budget's `window`. A loss counts in the budget for its
-`window` either way.
+its signed send and cancels, written before each broadcast, then what its
+receipt spent and repaid. A charged row is dropped `receipt_lag_blocks` after
+its receipt, so a reorg that removes it has it sent again and charged anew; a
+failed one an hour after it failed.
 
 - An identity has one request in flight: another is `IdentityBusy` until the
   row is dropped or failed. Before its check, a relay answers only for its own
-  id; busy and held answer after it, so a batch the wallet's key did not sign
-  is refused by its check and learns nothing of the identity's request.
-- A loss refuses the identity as `IdentityHeld` until its row is dropped:
-  `loss_hold` after a reverted batch, a skipped refund or a receipt that does
-  not parse, so an honest batch
-  that reverts after a good check waits as long; the budget's `window` after
-  a landed cancel, an L1 fee over its bound, or balances left unread.
-- The global budget sums the rows' charged losses over its `window`. Past it
-  sending pauses until the window passes; under `min_balance`, until the key
-  is funded. A send also counts each send not yet charged at its worst.
+  id; busy answers after it, so a batch the wallet's key did not sign is
+  refused by its check and learns nothing of the identity's request.
+- Each charge is booked, in the transaction that stores it, in a one-row
+  ledger and in the identity's debt. The ledger's `spent` adds the send's gas
+  and L1 fee, plus its value when its refund was skipped; its `repaid` adds
+  `R - value` when the refund landed, so it counts the surplus of every landed
+  batch. A loss, what was spent beyond what was repaid, adds to the identity's
+  debt; a landed refund clears the debt it was admitted to repay. A charge a
+  reorg replaces is subtracted first.
+- An identity with a debt is `DebtOwed` (`args.debt`) for any batch but a
+  repay batch: a session batch of refund calls only, at most
+  `repay_gas_limit`, or, with no wallet yet, an onboarding. Its refund must
+  cover its gas, the debt and the surcharge. A repay that runs without
+  repaying, reverted, its refund skipped or its receipt unparsed, ends the
+  identity's sponsorship: `RepayFailed`. A cancel, or a failure before
+  broadcast, does not.
+- While the ledger's `spent` is above its `repaid`, quotes and checks add a
+  surcharge of `fee_percent` of the price.
+- Under `min_balance` sending pauses until the key is funded.
 - A database of another schema version is refused, naming the fix: start on
   a fresh file. This is a pre-release; there is no migration. Before moving
   to a fresh file, stop sending and wait until the old binary's `stats`
@@ -61,10 +65,11 @@ means. Durations are humantime (`"10s"`); wei amounts are decimal strings.
 Relative paths are read from the file's directory. Loading refuses, naming the
 setting, a zero `poll_interval`, `request_timeout`, `tick_timeout` or
 `concurrency_limit`, a `tip_percentile` outside 50 to 90, a `max_gas_limit`
-above 2^24 (EIP-7825), an `l1_margin_percent` under 100, a `global_budget` window under 1 s,
-a `loss_hold` under that window, both in whole seconds,
-a `receipt_lag_blocks` of 0, an API port equal to `metrics_port`, and an empty
-`RELAYER_SIGNER`.
+above 2^24 (EIP-7825), an `l1_margin_percent` under 100, a
+`receipt_lag_blocks` of 0, a `session_gas_limit` or `repay_gas_limit` over
+`max_gas_limit` or `per_node_gas`'s smallest window, a `max_gas_limit` over
+`per_ip_gas`'s, `per_ip_gas` without `per_ip`, `sponsor_onboarding = true` on
+chain 1, an API port equal to `metrics_port`, and an empty `RELAYER_SIGNER`.
 
 A tick, and each node request, ends at `tick_timeout`: a tick past it is dropped
 and logged, and the next resumes its sends, which are committed before they are
@@ -108,17 +113,8 @@ serves through:
   `UnsupportedRelease`;
 - the signer's balance is under `min_balance`: sending pauses until it is
   funded;
-- `global_budget` is under one request's worst loss, `max_gas_limit` at
-  `max_fee_percent` of the base fee plus the L1 fee bound of `max_gas_limit`
-  of zero-byte calldata, at most 128 KiB: such a request is `OverBudget`;
 - the OP-stack operator fee is on, which pauses sending while a tick finds it
   on, or `L1Block` has no operator fee getters.
-
-A request whose worst loss, its gas at the head's fee cap (M × base fee, at
-least the floor, at most the cap from R), its L1 fee bound and its `value` in
-full, is over what the charged losses leave of the global budget is refused
-as `OverBudget` when relayed, and fails as `OverBudget` at its send when it
-is over what they and the sends not yet charged, each at its worst, leave.
 
 ## HTTP API
 
@@ -126,8 +122,8 @@ On `[http] port`:
 
 | Route                  | Body                     | Answer |
 | ---------------------- | ------------------------ | ------ |
-| `GET /v1/config`       |                          | `200` chain id, relayer, factory, registry, supported releases, limits |
-| `POST /v1/quote`       | `{wallet, create?, data}` | `200 {relayer, callGas, gasLimit, maxFeePerGas, l1FeeBound, minRefund, validUntil}` |
+| `GET /v1/config`       |                          | `200` chain id, relayer (the refund address), factory, registry, supported releases, limits, `feePercent` |
+| `POST /v1/quote`       | `{wallet, create?, data}` | `200 {relayer, callGas, gasLimit, maxFeePerGas, l1FeeBound, minRefund, surcharge, debt, validUntil}` |
 | `POST /v1/relay`       | `{wallet, create?, data, gasLimit}` | `202 {id, status}` |
 | `GET /v1/relay/{id}`   |                          | `200 {status, txHashes, blockNumber?, reverted?, error?}` |
 | `GET /health`          |                          | `200 OK`, or `503` once no tick succeeded for `tick_timeout` and ten poll intervals |
@@ -135,11 +131,32 @@ On `[http] port`:
 The API answers CORS preflights from any origin, for `GET` and `POST` with a
 `content-type` header; it takes no credentials.
 
-The relayer pays only for a batch that signs its wallet in, which takes a
-fresh identity proof: a top-level call of the wallet (itself or
-`address(0)`) to `addSessionByLogin`, or to `linkIdentity` while the wallet
-has no code or never had a session, as a new wallet's onboarding does.
-Anything else is `SignInMissing`, quoted or relayed. A login in the wallet's
+The relayer pays for a batch that signs its wallet in, which takes a fresh
+identity proof: a top-level call of the wallet (itself or `address(0)`) to
+`addSessionByLogin`, or to `linkIdentity` while the wallet has no code or never
+had a session, as a new wallet's onboarding does. With
+`sponsor_onboarding = false`, the default on chain 1, one that creates its
+wallet is `OnboardingUnsponsored`. It also pays for a session batch: one of an
+existing factory wallet whose every signature is by a session live at the
+batch's `at`, at most `session_gas_limit`, its refund calls `(relayer, R, "")`
+anywhere in it and summed. Anything else is `SignInMissing`, quoted or
+relayed. A quote of a below-quorum session batch does not price the session
+rules' check: its relay answers `GasLimitTooLow` with the limit to sign for.
+
+A quote's `minRefund` is the gas price; the client signs a refund of at least
+`value + minRefund + surcharge + debt`, `debt` its identity's, and a send's fee
+cap comes from the refund less the surcharge and the debt.
+
+Session batches count their gas in their identity's windows, `per_node_gas`:
+over a full one a relay is `WindowFull` until it ends (`args.until`). With
+`per_ip = true`, every relay names its client in its rightmost
+`X-Forwarded-For` entry, an IPv6 address keyed at its /48, or is refused as
+`BadRequest`; every batch counts in its client's windows, `per_ip_gas`, and
+one that does not repay holds its client for `loss_hold`, refusing
+identities that never repaid a batch as `ClientHeld` (`args.until`). Off, no
+header is read and nothing is held per IP.
+
+A login in the wallet's
 own batch names the wallet as its submitter. A login at the head of the
 batch can sign that batch: a new device's key alone, or two platforms'
 logins at 2 of 3. A login after any other call signs only from the next
@@ -202,14 +219,17 @@ A refusal is `{"error": {"name", "message", "args"?, "contract"?}}`:
 
 | Status | Names |
 | ------ | ----- |
-| `400`  | `BadRequest`, `NoncanonicalData`, `RefundMissing`, `SignInMissing`, `RefundTooLow`, `GasLimitTooLow`, `GasLimitTooHigh`, `TooLarge`, `ValueTooHigh`, `UnknownWallet`, `UnsupportedRelease`, `Expired`, `DeadlineTooFar`, a reverting batch's decoded error (`Reverted` when unknown) |
+| `400`  | `BadRequest`, `NoncanonicalData`, `RefundMissing`, `SignInMissing`, `OnboardingUnsponsored`, `RefundTooLow`, `GasLimitTooLow`, `GasLimitTooHigh`, `TooLarge`, `ValueTooHigh`, `UnknownWallet`, `UnsupportedRelease`, `Expired`, `DeadlineTooFar`, a reverting batch's decoded error (`Reverted` when unknown) |
+| `402`  | `DebtOwed`: repay `args.debt` first with a batch of refund calls only |
+| `403`  | `RepayFailed`: a repay of the identity failed; it is not sponsored |
 | `404`  | `UnknownRequest` |
 | `408`  | past `request_timeout` |
 | `409`  | `IdentityBusy`: another request of the identity is in flight, `args.id` |
-| `429`  | `IdentityHeld`: a loss holds the identity until `args.until`, in unix seconds |
-| `503`  | `OverBudget` (`args.worst`, `args.left`), `RelayerUnderfunded`, `Paused`, `Node`, `Ledger` |
+| `429`  | `WindowFull`, `ClientHeld`: until `args.until`, in unix seconds |
+| `503`  | `RelayerUnderfunded`, `Paused`, `Node`, `Ledger` |
 
-`GET /metrics` is OpenMetrics on `[http] metrics_port`, under `libid_relayer_`.
+`GET /metrics` is OpenMetrics on `[http] metrics_port`, under `libid_relayer_`;
+`debt_wei` is the identities' losses not yet repaid.
 
 ## Local stack
 
@@ -237,7 +257,9 @@ identity registry's and the escrow's addresses.
   sent to it directly hold its file descriptors and its quote and relay
   permits. Config, status and `/health` answer outside those permits; a
   shutdown waits for requests in flight at most `request_timeout`. The
-  relayer bounds losses per identity and in total, not per caller.
+  relayer bounds losses per identity, and per IP only with `per_ip`, which
+  trusts the rightmost `X-Forwarded-For`: only behind a proxy that appends
+  it.
 - Keep `/metrics` private: it has its own port for that.
 - Watch `libid_relayer_oldest_in_flight_seconds`: a node that refuses sends
   and cancels with errors that name no pool refusal stalls the queue with no
@@ -246,13 +268,19 @@ identity registry's and the escrow's addresses.
   file, not on another host.
 - Fund the key. Under `min_balance` the relayer pauses sending and answers
   `503`; watch `libid_relayer_key_balance_wei` and `libid_relayer_paused`.
+- Watch `libid_relayer_debt_wei`: losses identities have not repaid. While
+  the ledger's spent is above its repaid, quotes carry the `fee_percent`
+  surcharge.
 - While sending is paused, for any reason, a relay answers `503 Paused`.
   Sending resumes on its own once the key is funded, the operator fee is off,
-  the global budget's window has passed, or a lagging node serves our missing
-  receipt. Another sender's transaction on the key, pending at our nonce or
-  mined, holds the pause until a restart, and start refuses while the key's
-  nonce is past the ledger's: inspect the key, then start on a fresh `db`,
-  which drops the held identities and the budget's history.
+  or a lagging node serves our missing receipt. Another sender's transaction
+  on the key, pending at our nonce or mined, holds the pause until a restart,
+  and start refuses while the key's nonce is past the ledger's: inspect the
+  key, then start on a fresh `db`, which drops the identities' debts and the
+  ledger.
+- Every refund pays the sending key, which `/v1/config` serves as `relayer`.
+  Do not rotate it: agent sessions scope their refund leaf to that address,
+  and a new key breaks every one of them.
 - For a KMS key, set `RELAYER_SIGNER=alias/<name>` and `[key] address` to the
   key's address.
 

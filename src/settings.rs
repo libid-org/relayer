@@ -14,16 +14,24 @@ use alloy::primitives::{
     Address,
     U256,
 };
-use serde::Deserialize;
+use libid_limits::WindowLimits;
+use serde::{
+    Deserialize,
+    Deserializer,
+};
 
 use crate::{
     config::{
-        Budget,
         Config,
         FeeParams,
         L1Fee,
+        FEE_PERCENT,
         LOSS_HOLD,
+        PER_IP_GAS,
+        PER_NODE_GAS,
         QUEUE_WAIT,
+        REPAY_GAS_LIMIT,
+        SESSION_GAS_LIMIT,
         TICK_TIMEOUT,
     },
     http::Limits,
@@ -103,6 +111,8 @@ struct Fees {
     max_fee_percent: u64,
     max_cancel_fee_percent: u64,
     fee_params: FeeParams,
+    #[serde(default = "fee_percent")]
+    fee_percent: u64,
 }
 
 #[derive(Deserialize)]
@@ -125,6 +135,36 @@ fn loss_hold() -> Duration {
     LOSS_HOLD
 }
 
+fn fee_percent() -> u64 {
+    FEE_PERCENT
+}
+
+fn session_gas_limit() -> u64 {
+    SESSION_GAS_LIMIT
+}
+
+fn repay_gas_limit() -> u64 {
+    REPAY_GAS_LIMIT
+}
+
+fn per_node_gas() -> WindowLimits {
+    PER_NODE_GAS.parse().expect("a window spec")
+}
+
+/// A `<count>/<window>` spec.
+fn windows<'de, D: Deserializer<'de>>(d: D) -> Result<WindowLimits, D::Error> {
+    String::deserialize(d)?
+        .parse()
+        .map_err(serde::de::Error::custom)
+}
+
+/// An optional `<count>/<window>` spec.
+fn some_windows<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<WindowLimits>, D::Error> {
+    windows(d).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Http {
@@ -138,9 +178,19 @@ struct Http {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Limit {
-    global_budget: Budget,
+    #[serde(default = "per_node_gas", deserialize_with = "windows")]
+    per_node_gas: WindowLimits,
+    #[serde(default)]
+    per_ip: bool,
+    #[serde(default, deserialize_with = "some_windows")]
+    per_ip_gas: Option<WindowLimits>,
     #[serde(default = "loss_hold", with = "humantime_serde")]
     loss_hold: Duration,
+    #[serde(default = "session_gas_limit")]
+    session_gas_limit: u64,
+    #[serde(default = "repay_gas_limit")]
+    repay_gas_limit: u64,
+    sponsor_onboarding: Option<bool>,
     max_gas_limit: u64,
     #[serde(default)]
     max_value: Option<U256>,
@@ -209,6 +259,17 @@ impl Settings {
         if let Some((_, name)) = zero.iter().find(|(zero, _)| *zero) {
             return Err(format!("{name} is 0: set it above 0").into());
         }
+        if limits.per_ip_gas.is_some() && !limits.per_ip {
+            return Err(
+                "[limits] per_ip_gas is set while per_ip is off: set per_ip = true, \
+                        or drop per_ip_gas"
+                    .into(),
+            );
+        }
+        let per_ip = limits.per_ip.then(|| {
+            let default = || PER_IP_GAS.parse().expect("a window spec");
+            limits.per_ip_gas.unwrap_or_else(default)
+        });
         let signer = env("RELAYER_SIGNER");
         if signer.as_deref() == Some("") {
             return Err(
@@ -235,8 +296,13 @@ impl Settings {
             min_balance: limits.min_balance,
             node_error_ticks: limits.node_error_ticks,
             receipt_lag_blocks: limits.receipt_lag_blocks,
-            global_budget: limits.global_budget,
+            fee_percent: fees.fee_percent,
+            per_node: limits.per_node_gas,
+            per_ip,
             loss_hold: limits.loss_hold,
+            session_gas_limit: limits.session_gas_limit,
+            repay_gas_limit: limits.repay_gas_limit,
+            sponsor_onboarding: limits.sponsor_onboarding.unwrap_or(chain.chain_id != 1),
             tick_timeout: state.tick_timeout,
         };
         config.validate()?;

@@ -55,6 +55,9 @@ max_cancel_fee_percent = 1000
 # "header" reads an OP-stack header's extraData; or a fixed rule:
 # fee_params = { fixed = { denominator = 8, elasticity = 2, min_base_fee = 0 } }
 fee_params = "header"
+# Optional, 10 by default: while the ledger's spent is above its repaid, a quote adds
+# a surcharge of this percent of its minRefund, served in /v1/config as feePercent.
+fee_percent = 10
 
 [state]
 # The SQLite ledger, one row per genesis identity, locked by one relayer at a time
@@ -74,17 +77,27 @@ request_timeout = "30s"
 concurrency_limit = 64
 
 [limits]
-# What all identities may lose over `window`, counting charged losses. A request
-# whose worst loss, value included, is over what is left is OverBudget; at its
-# send, each send not yet charged counts at its worst too. Keep it above one
-# request's worst loss, which start warns of: 8M gas at 210% of a 0.1 gwei base
-# fee is 1.68e15 wei, plus a fronted value. The window is at least 1s.
-global_budget = { wei = "20000000000000000", window = "1h" }
-# Optional, "24h" by default: how long a reverted batch, a skipped refund or a receipt
-# that does not parse refuses its identity (`IdentityHeld`); a landed cancel holds it
-# for global_budget's window.
-# At least that window.
+# Optional, this by default: the gas one identity's session batches may be sponsored
+# per window, as `<count>/<window>` entries; K, M and G count in powers of ten. A
+# batch over a full window is WindowFull. Sign-in batches, which take a fresh proof,
+# do not count.
+per_node_gas = "2M/1h,15M/24h"
+# Optional, 1000000 and 300000 by default: the highest gas limit of a session batch,
+# signed only by live sessions of an existing wallet, and of a repay batch, refund
+# calls only. Each at most per_node_gas's smallest window.
+session_gas_limit = 1000000
+repay_gas_limit = 300000
+# Optional, off by default: per-IP windows of every batch's gas, keyed on the
+# rightmost X-Forwarded-For entry, IPv6 at its /48; a relay without the header is
+# refused. Only behind a proxy that appends it, such as an AWS ALB.
+# per_ip = true
+# per_ip_gas = "20M/1h,100M/24h"
+# Optional, "24h" by default, with per_ip: how long a batch that reverts or skips its
+# refund holds its client IP (ClientHeld) for identities that never repaid a batch.
 loss_hold = "24h"
+# Optional, true by default except on chain 1: whether a batch that creates its
+# wallet is sponsored; else OnboardingUnsponsored. Never on chain 1.
+# sponsor_onboarding = false
 # The highest gas limit a request may be priced for: a real-proof onboarding's
 # createAndExecute is priced near 5.6M.
 max_gas_limit = 8000000

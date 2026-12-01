@@ -1,6 +1,6 @@
-//! What the ledger holds now: rows by status, the identities a loss holds, the loss the
-//! global budget counts, and the losses not yet charged. A paid row is dropped
-//! `receipt_lag_blocks` after its receipt, so there is no history to sum.
+//! What the ledger holds now: rows by status, the losses not yet charged, the
+//! identities' debt, and what the relayer spent and was repaid. A charged row is
+//! dropped `receipt_lag_blocks` after its receipt, so there is no history to sum.
 
 use std::{
     collections::BTreeMap,
@@ -18,14 +18,12 @@ use serde_json::{
     Value,
 };
 
-use crate::{
-    config::Config,
-    relay::{
-        counts,
-        lost,
-        versioned,
-        Error,
-    },
+use crate::relay::{
+    counts,
+    debt,
+    ledger,
+    versioned,
+    Error,
 };
 
 /// The ledger's numbers.
@@ -33,12 +31,15 @@ use crate::{
 pub struct Stats {
     /// Rows by status; an included one whose batch reverted counts as `reverted`.
     pub requests: BTreeMap<String, u64>,
-    /// Identities a loss holds.
-    pub held: u64,
-    /// What the global budget counts as lost over its window, in wei.
-    pub lost: U256,
     /// Included rows whose loss is not yet charged.
     pub pending: u64,
+    /// The identities' losses not yet repaid, in wei.
+    pub debt: U256,
+    /// What the relayer's sends cost, with the value of each skipped refund, in wei.
+    pub spent: U256,
+    /// What their refunds repaid, in wei: while under `spent`, quotes carry a
+    /// surcharge.
+    pub repaid: U256,
 }
 
 impl Stats {
@@ -46,9 +47,10 @@ impl Stats {
     pub fn json(&self) -> Value {
         json!({
             "requests": self.requests,
-            "held": self.held,
-            "lost": self.lost.to_string(),
             "pending": self.pending,
+            "debt": self.debt.to_string(),
+            "spent": self.spent.to_string(),
+            "repaid": self.repaid.to_string(),
         })
     }
 }
@@ -63,24 +65,26 @@ impl fmt::Display for Stats {
             &requests
         };
         writeln!(f, "requests      {requests}")?;
-        writeln!(f, "held          {}", self.held)?;
-        writeln!(f, "lost          {} wei", self.lost)?;
-        writeln!(f, "pending       {}", self.pending)
+        writeln!(f, "pending       {}", self.pending)?;
+        writeln!(f, "debt          {} wei", self.debt)?;
+        writeln!(f, "spent         {} wei", self.spent)?;
+        writeln!(f, "repaid        {} wei", self.repaid)
     }
 }
 
 /// The numbers of the ledger at `db`, opened read-only and of the schema version a
-/// relayer runs, under `config`'s budget window and loss hold.
-pub fn stats(db: &Path, config: &Config) -> Result<Stats, Error> {
+/// relayer runs.
+pub fn stats(db: &Path) -> Result<Stats, Error> {
     let path = db;
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     versioned(&db, path)?;
-    let (requests, held, pending) =
-        counts(&db, (config.loss_hold, config.global_budget.window))?;
+    let (requests, pending) = counts(&db)?;
+    let (spent, repaid) = ledger(&db)?;
     Ok(Stats {
         requests,
-        held,
-        lost: lost(&db, config.global_budget.window, true)?,
         pending,
+        debt: debt(&db)?,
+        spent,
+        repaid,
     })
 }
