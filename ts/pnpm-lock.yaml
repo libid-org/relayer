@@ -11,6 +11,9 @@ importers:
       '@libid/contracts':
         specifier: file:vendor/contracts
         version: file:vendor/contracts(viem@2.58.6(typescript@5.9.3))
+      '@libid/relayer-client':
+        specifier: link:vendor/relayer-client
+        version: link:vendor/relayer-client
     devDependencies:
       '@biomejs/biome':
         specifier: ^2.6.8

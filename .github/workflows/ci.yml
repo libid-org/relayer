@@ -81,8 +81,9 @@ jobs:
         run: cargo test --locked
 
   # Onboardings through compose.yaml's stack, over HTTP: the Rust test's, and
-  # the TypeScript client's (ts/), whose checks run here too. The Rust test
-  # compiles the contracts crate, so it vendors like the `rust` job.
+  # the TypeScript client's (ts/), at the libID commit that
+  # scripts/vendor-relayer-client.sh pins. The Rust test compiles the
+  # contracts crate, so it vendors like the `rust` job.
   e2e:
     name: E2E (compose)
     runs-on: ubuntu-latest
@@ -140,6 +141,7 @@ jobs:
       - name: Build and install the client
         run: |
           scripts/vendor-contracts-ts.sh
+          scripts/vendor-relayer-client.sh
           pnpm -C ts install --frozen-lockfile
 
       - name: Client checks
@@ -203,6 +205,7 @@ jobs:
       - name: Build and install the client
         run: |
           scripts/vendor-contracts-ts.sh
+          scripts/vendor-relayer-client.sh
           pnpm -C ts install --frozen-lockfile
 
       - name: Swap routes on a fork of Base

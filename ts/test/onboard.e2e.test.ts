@@ -55,7 +55,7 @@ import {
   signInTransactionData,
   waitFor,
   walletAddress,
-} from '../src/index.js'
+} from '@libid/relayer-client'
 
 const API = 'http://127.0.0.1:8080'
 const ANVIL = 'http://127.0.0.1:8545'

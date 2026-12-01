@@ -230,9 +230,11 @@ identity registry's and the escrow's addresses.
 
 ## Client
 
-[`ts/`](ts/README.md) is `@libid/relayer-client`, a TypeScript client that
+`@libid/relayer-client`, in the libID monorepo (`ts/packages/relayer-client`),
 onboards a wallet through the API: link, bind, escrow claim, a token swap
-when the claimed ETH falls short, and refund, in one relayed transaction.
+when the claimed ETH falls short, and refund, in one relayed transaction. It
+also signs a new key in to a wallet. [`ts/`](ts/README.md) holds its e2e tests
+against this repo's compose stack.
 
 ## Operate
 
@@ -304,7 +306,7 @@ cargo test
 
 CI (`.github/workflows/ci.yml`) runs the vendor script, then formatting,
 clippy and the tests, on the Foundry and Rust versions it pins; its `e2e` job
-runs the client's checks, then the Rust and the client's e2e tests against the
-compose stack; its `swap-fork` job runs the client's swap routes on a fork of
+runs the client's unit tests at the pinned libID commit, then the Rust and the
+client's e2e tests against the compose stack; its `swap-fork` job runs the client's swap routes on a fork of
 Base's live head (`pnpm -C ts test:fork`), the only job given `BASE_RPC_URL`,
 and is not meant to be required.
