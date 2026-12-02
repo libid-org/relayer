@@ -5,7 +5,8 @@ CREATE TABLE identities (platform BLOB NOT NULL, id_node BLOB NOT NULL,
     status TEXT NOT NULL, at INTEGER NOT NULL DEFAULT (unixepoch()), nonce INTEGER,
     hashes BLOB, signed_at INTEGER, worst BLOB, spent BLOB, refunded BLOB, loss BLOB,
     unpaid INTEGER, unattributed INTEGER, block INTEGER, block_hash BLOB, reverted INTEGER, failure TEXT,
-    tx TEXT NOT NULL, send BLOB, cancel BLOB, detail BLOB, PRIMARY KEY (platform, id_node),
+    tx TEXT NOT NULL, send BLOB, cancel BLOB, detail BLOB, held_until INTEGER,
+    PRIMARY KEY (platform, id_node),
     CHECK ((loss IS NULL) = (spent IS NULL) AND (loss IS NULL) = (refunded IS NULL)
         AND (loss IS NULL) = (unpaid IS NULL) AND (loss IS NULL) = (unattributed IS NULL)));
 CREATE INDEX identities_status ON identities (status);

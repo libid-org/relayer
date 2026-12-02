@@ -681,6 +681,40 @@ async fn per_ip_limits_hold_a_client_whose_batch_did_not_repay() {
     assert_eq!(code, 202, "repaid, yet held: {served}");
 }
 
+/// An unpaid batch a reorg removes and lands unpaid again keeps its client's hold
+/// to its first end.
+#[tokio::test]
+async fn a_rebooked_unpaid_batch_keeps_its_hold() {
+    let (o, path) = (Onboarding::new(true).await, db("rehold"));
+    let config = Config {
+        per_ip: Some(relayer::config::PER_IP_GAS.parse().unwrap()),
+        ..o.config()
+    };
+    let s = Server::start(&o, config, &path, Duration::from_secs(3600)).await;
+    let ledger = rusqlite::Connection::open(&path).unwrap();
+    let held = || {
+        let sql = "SELECT until FROM ip_holds";
+        ledger.query_row(sql, [], |r| r.get::<_, u64>(0)).unwrap()
+    };
+    let snapshot = o.owner.anvil_snapshot().await.unwrap();
+    let request = o.request_for(&o.onboarding()).await;
+    let (code, accepted) = s.relay_from(&request, Some("203.0.113.7")).await;
+    assert_eq!(code, 202, "{accepted}");
+    let unpaid = async || {
+        o.owner.anvil_set_auto_mine(false).await.unwrap();
+        s.service.tick().await;
+        o.set_code(o.wallet, "60006000fd").await; // REVERT: mined, status 0
+        let done = s.settle(&o, &accepted["id"], "included").await;
+        assert_eq!(done["reverted"], true, "{done}");
+    };
+    unpaid().await;
+    let until = held();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(o.owner.anvil_revert(snapshot).await.unwrap());
+    unpaid().await;
+    assert_eq!(held(), until, "the rebook extended the hold");
+}
+
 /// A browser's preflight of a relay is answered for any origin.
 #[tokio::test]
 async fn a_browser_preflight_is_allowed() {

@@ -1260,7 +1260,8 @@ impl<P: Provider> Relayer<P> {
 
     /// Book `charge` as `id`'s, in place of the one booked before: the row's charge,
     /// and the [`Effect`] of the new one less the old's on the ledger and its
-    /// identity; and, for an unpaid one, its client's IP held for `loss_hold`.
+    /// identity; and, for an unpaid one, its client's IP held for `loss_hold` from the
+    /// row's first unpaid charge.
     fn book(
         &self,
         db: &Connection,
@@ -1331,10 +1332,16 @@ impl<P: Provider> Relayer<P> {
             ],
         )?;
         if let Some(client) = client.filter(|_| charge.is_some_and(|c| c.unpaid)) {
+            let until: u64 = db.query_row(
+                "UPDATE identities SET held_until = coalesce(held_until, unixepoch() + ?2) \
+                 WHERE id = ?1 RETURNING held_until",
+                params![&id[..], self.config.loss_hold.as_secs()],
+                first,
+            )?;
             db.execute(
-                "INSERT INTO ip_holds (client_key, until) VALUES (?1, unixepoch() + ?2) \
+                "INSERT INTO ip_holds (client_key, until) VALUES (?1, ?2) \
                  ON CONFLICT (client_key) DO UPDATE SET until = max(until, excluded.until)",
-                params![client, self.config.loss_hold.as_secs()],
+                params![client, until],
             )?;
         }
         let row = charge.map(|c| {
