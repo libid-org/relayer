@@ -6,6 +6,7 @@ use alloy::primitives::{
     Address,
     U256,
 };
+use libid_limits::WindowLimits;
 use serde::Deserialize;
 
 /// The send-to-inclusion window a production chain is configured with. The fee
@@ -31,13 +32,27 @@ pub const TICK_TIMEOUT: Duration = Duration::from_secs(30);
 /// The fee-history percentile a send's tip is read at, between 50 and 90.
 pub const TIP_PERCENTILE: f64 = 75.0;
 
-/// How long a loss refuses its identity on a production chain.
+/// How long a batch that does not repay holds its client IP, when IP limits are on.
 pub const LOSS_HOLD: Duration = Duration::from_secs(24 * 3600);
 
-const UNLIMITED: Budget = Budget {
-    wei: U256::MAX,
-    window: Duration::from_secs(3600),
-};
+/// The sponsored gas of one identity's session batches, per window.
+pub const PER_NODE_GAS: &str = "2M/1h,15M/24h";
+
+/// The sponsored gas of one client IP's batches, per window, once IP limits are on.
+pub const PER_IP_GAS: &str = "20M/1h,100M/24h";
+
+/// The surcharge, in percent of the quote's `minRefund`, while the ledger's losses
+/// exceed its repayments.
+pub const FEE_PERCENT: u64 = 10;
+
+/// The highest gas limit of a session batch: twice an `agentPolicy` batch with a swap,
+/// estimated as a below-quorum transfer and refund, relayed at 215k on anvil, and a
+/// swap's 250k more.
+pub const SESSION_GAS_LIMIT: u64 = 1_000_000;
+
+/// The highest gas limit of a repay batch, refund calls only: a below-quorum refund is
+/// relayed at 163k on anvil, a passkey's 16k more.
+pub const REPAY_GAS_LIMIT: u64 = 300_000;
 
 /// How the relayer bounds the L1 data fee of a send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -120,17 +135,6 @@ pub enum FeeParams {
     Fixed(Eip1559),
 }
 
-/// At most `wei` lost over any `window`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Budget {
-    /// The loss that trips the budget, in wei.
-    pub wei: U256,
-    /// How far back losses count.
-    #[serde(with = "humantime_serde")]
-    pub window: Duration,
-}
-
 /// One chain's relayer configuration.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -183,11 +187,24 @@ pub struct Config {
     /// node, before sending pauses; and a receipt's loss stays pending for the key's
     /// balances before it is charged as unrefunded.
     pub receipt_lag_blocks: u64,
-    /// The loss budget of all identities. Its charged losses past it pause sending and
-    /// requests are `Paused`; a send also counts each send not yet charged at its worst.
-    pub global_budget: Budget,
-    /// How long a loss refuses its identity as `IdentityHeld`.
+    /// The surcharge, in percent of the price, while the ledger's spent exceeds its
+    /// repaid.
+    pub fee_percent: u64,
+    /// The sponsored gas of one identity's session batches per window; above it,
+    /// `WindowFull`.
+    pub per_node: WindowLimits,
+    /// The sponsored gas of one client IP's batches per window, keyed on the rightmost
+    /// `X-Forwarded-For`; `None` reads no client IP.
+    pub per_ip: Option<WindowLimits>,
+    /// How long a batch that does not repay holds its client IP for identities that
+    /// never repaid one, as `ClientHeld`.
     pub loss_hold: Duration,
+    /// The highest gas limit of a session batch.
+    pub session_gas_limit: u64,
+    /// The highest gas limit of a repay batch.
+    pub repay_gas_limit: u64,
+    /// Whether a batch that creates its wallet is sponsored; never on chain 1.
+    pub sponsor_onboarding: bool,
     /// The most a tick may take: past it, the tick is dropped where it stands.
     pub tick_timeout: Duration,
 }
@@ -196,10 +213,10 @@ impl Config {
     /// An anvil chain's configuration: no L1 fee, and a 5 s inclusion window,
     /// as anvil mines each send at once; 1 s blocks and L1's base fee rule, M its
     /// growth over the window, cancels up to 10× the base fee, no balance floor, 5
-    /// ticks of node errors on a request, receipts up to 10 blocks behind, no loss
-    /// budget or value cap, a day's hold on a loss, [`QUEUE_WAIT`] in the queue, gas
-    /// limits up to [`MAX_TX_GAS`], and release 1, the one the contracts' test stack
-    /// publishes.
+    /// ticks of node errors on a request, receipts up to 10 blocks behind, no value
+    /// cap, the default limits and fee with no IP limits, onboarding sponsored,
+    /// [`QUEUE_WAIT`] in the queue, gas limits up to [`MAX_TX_GAS`], and release 1, the
+    /// one the contracts' test stack publishes.
     pub fn anvil(chain_id: u64, factory: Address, relayer: Address) -> Self {
         let mut config = Self {
             chain_id,
@@ -221,8 +238,13 @@ impl Config {
             min_balance: U256::ZERO,
             node_error_ticks: 5,
             receipt_lag_blocks: 10,
-            global_budget: UNLIMITED,
+            fee_percent: FEE_PERCENT,
+            per_node: PER_NODE_GAS.parse().expect("a window spec"),
+            per_ip: None,
             loss_hold: LOSS_HOLD,
+            session_gas_limit: SESSION_GAS_LIMIT,
+            repay_gas_limit: REPAY_GAS_LIMIT,
+            sponsor_onboarding: true,
             tick_timeout: TICK_TIMEOUT,
         };
         let window = config.blocks(config.inclusion_window);
@@ -233,7 +255,8 @@ impl Config {
     /// Refuses settings the sender cannot keep: no supported release, a max gas limit
     /// above [`MAX_TX_GAS`], an inclusion window shorter than two blocks, a max cancel
     /// fee below 1.1 × M, a tip percentile outside 50 to 90, an L1 margin under 100%,
-    /// a budget window under a second, a loss hold shorter than it, or no receipt lag.
+    /// no receipt lag, a gas cap that its windows never admit, or onboarding sponsored
+    /// on chain 1.
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.supported_releases.is_empty() {
             return Err("supported_releases is empty; list a release".into());
@@ -242,15 +265,36 @@ impl Config {
             let k = self.l1_margin;
             return Err(format!("l1_margin_percent {k} is under 100; raise it"));
         }
-        // The ledger counts both in whole seconds.
-        if self.global_budget.window.as_secs() == 0 {
-            return Err("global_budget's window is under 1s; set it to 1s or more".into());
+        if self.chain_id == 1 && self.sponsor_onboarding {
+            return Err("sponsor_onboarding is true on chain 1; set it false".into());
         }
-        let (hold, window) = (self.loss_hold, self.global_budget.window);
-        if hold.as_secs() < window.as_secs() {
-            return Err(format!(
-                "loss_hold {hold:?} is under global_budget's window {window:?}; raise it"
-            ));
+        let (node, ip) = (Some(&self.per_node), self.per_ip.as_ref());
+        let caps = [
+            (
+                "session_gas_limit",
+                self.session_gas_limit,
+                "per_node_gas",
+                node,
+            ),
+            (
+                "repay_gas_limit",
+                self.repay_gas_limit,
+                "per_node_gas",
+                node,
+            ),
+            ("max_gas_limit", self.max_gas_limit, "per_ip_gas", ip),
+        ];
+        for (cap, gas, windows, limits) in caps {
+            let smallest = limits.and_then(WindowLimits::smallest);
+            if let Some(smallest) = smallest.filter(|s| gas > *s) {
+                return Err(format!(
+                    "{cap} {gas} is over {windows}'s smallest window {smallest}; lower it"
+                ));
+            }
+            if gas > self.max_gas_limit {
+                let max = self.max_gas_limit;
+                return Err(format!("{cap} {gas} is over max_gas_limit {max}; lower it"));
+            }
         }
         if self.receipt_lag_blocks == 0 {
             return Err("receipt_lag_blocks is 0; set it to 1 or more".into());

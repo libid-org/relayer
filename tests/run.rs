@@ -58,8 +58,31 @@ fn the_example_loads_with_its_overrides() {
         (7, 9090, 84532)
     );
     assert_eq!(s.config.fee_params, FeeParams::Header);
-    assert_eq!(s.config.global_budget.window, Duration::from_secs(3600));
     assert_eq!(s.config.loss_hold, Duration::from_secs(24 * 3600));
+    let (node, ip) = (s.config.per_node.to_string(), s.config.per_ip);
+    assert_eq!((node.as_str(), ip), ("2000000/3600s,15000000/86400s", None));
+    assert_eq!(
+        (s.config.fee_percent, s.config.sponsor_onboarding),
+        (10, true)
+    );
+    let on = load(
+        &EXAMPLE.replace("# per_ip = true", "per_ip = true"),
+        &|_| None,
+    );
+    let ip = on.unwrap().config.per_ip.unwrap().to_string();
+    assert_eq!(ip, "20000000/3600s,100000000/86400s");
+    let mainnet = EXAMPLE.replace("chain_id = 84532", "chain_id = 1");
+    let loaded = load(&mainnet, &|_| None).unwrap();
+    assert!(!loaded.config.sponsor_onboarding, "onboarding on chain 1");
+    let sponsored = "sponsor_onboarding = true";
+    let e = load(
+        &mainnet.replace("# sponsor_onboarding = false", sponsored),
+        &|_| None,
+    );
+    assert!(e
+        .err()
+        .unwrap()
+        .contains("sponsor_onboarding is true on chain 1"));
     assert!(s.db.ends_with("relayer.db") && s.db.is_absolute());
     assert_eq!(s.config.max_value, None);
     let unset = load(&EXAMPLE.replace("tick_timeout = \"30s\"", ""), &|_| None);
@@ -99,7 +122,7 @@ fn settings_it_cannot_run_with_are_refused() {
         move |n: &str| (n == name).then(|| value.to_owned())
     };
     #[rustfmt::skip]
-    let rows: [(&str, &str, &str, &str); 15] = [
+    let rows: [(&str, &str, &str, &str); 17] = [
         ("poll_interval = \"1s\"", "poll_interval = \"0s\"", "", "poll_interval"),
         ("concurrency_limit = 64", "concurrency_limit = 0", "", "concurrency_limit"),
         ("request_timeout = \"30s\"", "request_timeout = \"0s\"", "", "request_timeout"),
@@ -114,7 +137,9 @@ fn settings_it_cannot_run_with_are_refused() {
         ("max_gas_limit = 8000000", "max_gas_limit = 16777216", "", ""),
         ("l1_margin_percent = 130", "l1_margin_percent = 99", "", "l1_margin"),
         ("receipt_lag_blocks = 50", "receipt_lag_blocks = 0", "", "receipt_lag_blocks"),
-        ("\"20000000000000000\", window = \"1h\"", "\"20000000000000000\", window = \"0s\"", "", "global_budget"),
+        ("session_gas_limit = 1000000", "session_gas_limit = 2000001", "", "over per_node_gas's"),
+        ("per_node_gas = \"2M/1h,15M/24h\"", "per_node_gas = \"2M\"", "", "<limit>/<window>"),
+        ("# per_ip_gas", "per_ip_gas", "", "per_ip is off"),
     ];
     for (from, to, name, hint) in rows {
         let value = if name == "RELAYER_PORT" { "9090" } else { "" };
@@ -149,14 +174,9 @@ async fn each_startup_check_refuses_or_warns_with_its_hint() {
     let (ep, implementation) = (o.stack.entry_point, o.stack.release.implementation);
     let missing_ep = format!("no EntryPoint v0.9 at {ep}");
     let op = with(&|c| c.l1_fee = L1Fee::OpStack);
-    // The oracle's L1 fee bound: 0, or for one row its calldata size × 2^230.
+    // The oracle's L1 fee bound: 0.
     let oracle = alloy::primitives::address!("420000000000000000000000000000000000000F");
     o.set_code(oracle, zero).await;
-    let huge = "60043560e61b60005260206000f3";
-    let costly = with(&|c| {
-        (c.l1_fee, c.global_budget.wei) = (L1Fee::OpStack, U256::MAX >> 10);
-        c.max_gas_limit = 5_000_000; // 1 250 000 zero bytes: an L1 bound over 2^250
-    });
     let balance = o.owner.get_balance(o.relayer_address).await.unwrap();
     // A block a second, as the configuration sets, for the OP-stack rows.
     o.owner.anvil_mine(Some(12), Some(1)).await.unwrap();
@@ -172,14 +192,9 @@ async fn each_startup_check_refuses_or_warns_with_its_hint() {
         (ok.clone(), Some((o.stack.factory, "60406000f3")), "published no release", ""),
         (with(&|c| c.supported_releases = vec![2]), None, "", "run a relayer that decodes"),
         (with(&|c| c.min_balance = U256::MAX), None, "", "fund"),
-        (with(&|c| c.global_budget.wei = U256::ONE), None, "", "global_budget 1 is below"),
         // Blocks a second apart below, not the 2 s set.
         (with(&|c| (c.l1_fee, c.block_time) = (L1Fee::OpStack, Duration::from_secs(2))),
          None, "block_time 2s", ""),
-        // 5M gas at a fee bound over 2e5 wei is over 1e12 wei.
-        (with(&|c| (c.max_gas_limit, c.global_budget.wei) = (5_000_000, U256::from(10u64.pow(12)))),
-         None, "", "below one request's worst loss"),
-        (costly, Some((oracle, huge)), "", "the L1 fee bound"),
         (op.clone(), Some((l1_block, one)), "", "operator fee is on"),
         (op.clone(), Some((l1_block, revert)), "", "no operator fee getters"),
         (op.clone(), Some((l1_block, "60016000f3")), "buffer overrun", ""), // one byte back
@@ -209,20 +224,10 @@ async fn each_startup_check_refuses_or_warns_with_its_hint() {
         }
         o.owner.anvil_set_code(at, kept).await.unwrap();
     }
-    // A global budget of exactly one request's worst loss passes unwarned.
-    let budget =
-        |wei| with(&|c| (c.max_gas_limit, c.global_budget.wei) = (5_000_000, wei));
-    let warned = check(&o.relayer, &budget(U256::ONE), o.relayer_address).await;
-    let warned = warned.unwrap().concat();
-    let worst = warned.split("worst loss ").nth(1).unwrap();
-    let worst = &worst[..worst.find(',').unwrap()];
-    let exact = budget(worst.parse().unwrap());
-    let none = check(&o.relayer, &exact, o.relayer_address).await.unwrap();
-    assert!(none.is_empty(), "{none:?}");
-    // A batch's value is not a loss: a value cap adds none.
+    // A value cap adds no warning.
     let capped = Config {
         max_value: Some(U256::MAX),
-        ..exact
+        ..ok
     };
     let none = check(&o.relayer, &capped, o.relayer_address).await.unwrap();
     assert!(none.is_empty(), "{none:?}");
@@ -282,7 +287,6 @@ async fn run_serves_from_a_file_and_no_output_carries_a_secret() {
             ("port = 8080", "port = 0"), ("metrics_port = 9090", "metrics_port = 0"),
             // /health goes stale 1 s and ten 100 ms polls after the last good tick.
             ("tick_timeout = \"30s\"", "tick_timeout = \"1s\""),
-            ("\"20000000000000000\"", "\"1000000000000000000\""),
         ];
         let pairs = anvil.iter().chain(extra);
         let replace = |t: String, (a, b): &(&str, &str)| {
