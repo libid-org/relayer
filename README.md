@@ -140,8 +140,9 @@ wallet is `OnboardingUnsponsored`. It also pays for a session batch: one of an
 existing factory wallet whose every signature is by a session live at the
 batch's `at`, at most `session_gas_limit`, its refund calls `(relayer, R, "")`
 anywhere in it and summed. Anything else is `SignInMissing`, quoted or
-relayed. A quote of a below-quorum session batch does not price the session
-rules' check: its relay answers `GasLimitTooLow` with the limit to sign for.
+relayed. A below-quorum draft's dummy signature stops its run before the
+session rules' check, so a quote adds that check's gas, measured per batch and
+per call, for a draft that carries call proofs.
 
 A quote's `minRefund` is the gas price; the client signs a refund of at least
 `value + minRefund + surcharge + debt`, `debt` its identity's, and a send's fee

@@ -513,6 +513,23 @@ async fn a_loss_is_owed_until_an_onboarding_repays_it() {
     );
     let (code, accepted) = s.relay(&request).await;
     assert_eq!(code, 202, "{accepted}");
+    // Queued owing the debt and the surcharge, its fee cap from the rest of R.
+    let ledger = rusqlite::Connection::open(&path).unwrap();
+    let sql = "SELECT net, l1, owed, surcharge, tx FROM identities";
+    let word =
+        |r: &rusqlite::Row, i| r.get::<_, Vec<u8>>(i).map(|w| U256::from_be_slice(&w));
+    let row = |r: &rusqlite::Row| {
+        Ok((
+            [word(r, 0)?, word(r, 1)?, word(r, 2)?, word(r, 3)?],
+            r.get::<_, String>(4)?,
+        ))
+    };
+    let ([net, l1, owed, surcharge], tx) = ledger.query_row(sql, [], row).unwrap();
+    assert_eq!(owed, first);
+    assert!(surcharge > U256::ZERO, "no surcharge while short");
+    let tx: TransactionRequest = serde_json::from_str(&tx).unwrap();
+    let cap = (net - owed - surcharge - l1) / U256::from(tx.gas.unwrap());
+    assert_eq!(U256::from(tx.max_fee_per_gas.unwrap()), cap);
     let done = s.settle(&o, &accepted["id"], "included").await;
     assert_eq!(done["reverted"], false, "{done}");
     let stats = stats(&path).unwrap();
@@ -522,7 +539,6 @@ async fn a_loss_is_owed_until_an_onboarding_repays_it() {
         (U256::ZERO, spent, o.refund() - o.value)
     );
     s.past_lag(&o).await;
-    let ledger = rusqlite::Connection::open(&path).unwrap();
     ledger
         .execute("UPDATE nodes SET debt = ?1", [first.to_be_bytes::<32>()])
         .unwrap();
@@ -579,6 +595,13 @@ async fn per_ip_limits_hold_a_client_whose_batch_did_not_repay() {
     let held = s.relay_from(&request, a).await;
     assert_eq!((held.0, name(&held.1)), (429, "ClientHeld"), "{}", held.1);
     assert_eq!(held.1["error"]["args"]["until"], until);
+    let full = "UPDATE windows SET units = 1000000000 WHERE dimension = 'ip-gas' \
+                AND client_key = '198.51.100.4'";
+    ledger.execute(full, []).unwrap();
+    let (code, refused) = s.relay_from(&request, b).await;
+    assert_eq!((code, name(&refused)), (429, "WindowFull"), "{refused}");
+    assert!(refused["error"]["args"]["until"].as_u64().unwrap() % 3600 == 0);
+    ledger.execute("DELETE FROM windows", []).unwrap();
     assert_eq!(s.relay_from(&request, b).await.0, 202, "held from B");
     // Had identity 2 repaid a batch, A would serve it: B's request dropped, its node
     // marked repaid.

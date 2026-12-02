@@ -108,15 +108,6 @@ impl Onboarding {
         }
     }
 
-    /// `gas_limit`, or the limit a `GasLimitTooLow` of `data` at it requires: below
-    /// quorum the quote does not price the session rules' check.
-    async fn priced(&self, data: &Bytes, gas_limit: u64) -> u64 {
-        match self.check_at(data, gas_limit).await {
-            Err(Refusal::GasLimitTooLow { required }) => required,
-            _ => gas_limit,
-        }
-    }
-
     /// The relayer's check of `data` at `gas_limit`, without sending.
     async fn check_at(&self, data: &Bytes, gas_limit: u64) -> Result<Checked, Refusal> {
         let request = self.request_at(data, gas_limit).await;
@@ -319,7 +310,9 @@ async fn the_create_path_lands_at_the_relay_time_limit() {
 /// An existing wallet signing in: two admin signers at quorum are quoted at least
 /// their run's limit, and they and one signer each land at their quoted limit. Below
 /// quorum, with no login, a native refund alone, a repay batch, and an ERC-20 transfer
-/// with its refund, a session batch, are signed by live sessions alone and land.
+/// with its refund, a session batch, are signed by live sessions alone: each quoted
+/// within 20k of its run's limit, the session rules' check included, and lands at
+/// its quoted limit.
 #[tokio::test]
 async fn session_batches_are_quoted_within_the_gas_margin() {
     let o = Onboarding::new(true).await;
@@ -381,8 +374,14 @@ async fn session_batches_are_quoted_within_the_gas_margin() {
     for b in &cases {
         let q = o.quote_with(&o.config(), b).await;
         let data = o.authorize(b, Some(&q.call_gas)).await;
-        let limit = o.priced(&data, q.gas_limit).await;
-        o.send(&o.request_at(&data, limit).await).await;
+        let run = o.limit(&data, U256::ZERO).await;
+        let over = q.gas_limit.checked_sub(run);
+        assert!(
+            over.is_some_and(|g| g < 20_000),
+            "{} for {run}",
+            q.gas_limit
+        );
+        o.send(&o.request_at(&data, q.gas_limit).await).await;
     }
     // A refund drafted at 0 and signed at R: the quote covers sending value.
     let at_quorum = |calls| Batch(o.signing_in(4, calls), o.value, vec![&o.k], None);
@@ -801,7 +800,8 @@ async fn floors_are_at_most_the_run_and_the_run_past_8_calls() {
     assert_eq!(q.call_gas, vec![run; 9]);
 }
 
-/// A session batch of an identity that owes a debt is `DebtOwed`, and its quote shows
+/// A session batch over `session_gas_limit` is `GasLimitTooHigh`; one of an identity
+/// that owes a debt is `DebtOwed`, and its quote shows
 /// the debt. A repay batch, refund calls alone, whose refund covers its gas and the
 /// debt, clears it; then the identity's session batches are sponsored until its window
 /// of their gas is full.
@@ -822,16 +822,10 @@ async fn a_debt_is_repaid_before_session_batches_fill_their_window() {
         let calls = vec![call(token, U256::ZERO, transfer.clone()), o.repay(r)];
         below(calls, &k4, vec![to_token.clone(), refund.clone()])
     };
-    let priced = async |b: &Batch<'_>| {
-        let q = o.quote_with(&o.config(), b).await;
-        let data = o.authorize(b, Some(&q.call_gas)).await;
-        let limit = o.priced(&data, q.gas_limit).await;
-        Quote {
-            gas_limit: limit,
-            ..q
-        }
-    };
-    let (qr, qs) = (priced(&repay).await, priced(&session()).await);
+    let (qr, qs) = (
+        o.quote_with(&o.config(), &repay).await,
+        o.quote_with(&o.config(), &session()).await,
+    );
     let config = Config {
         per_node: format!("{}/1h", qr.gas_limit + qs.gas_limit)
             .parse()
@@ -864,6 +858,14 @@ async fn a_debt_is_repaid_before_session_batches_fill_their_window() {
         let data = o.authorize(b, Some(&q.call_gas)).await;
         rel.relay(&o.request_at(&data, q.gas_limit).await).await
     };
+    let over = Quote {
+        gas_limit: qs.gas_limit + 1,
+        ..qs.clone()
+    };
+    let high = relay(&session(), &over).await;
+    let capped =
+        matches!(high, Err(Refusal::GasLimitTooHigh { max }) if max == qs.gas_limit);
+    assert!(capped, "{high:?}");
     let owed = relay(&session(), &qs).await;
     assert!(
         matches!(owed, Err(Refusal::DebtOwed { debt: d }) if d == debt),
