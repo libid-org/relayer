@@ -254,8 +254,8 @@ async fn the_create_path_lands_at_the_relay_time_limit() {
 /// their run's limit, and they and one signer each land at their quoted limit. Below
 /// quorum, with no login, a native refund alone, a repay batch, and an ERC-20 transfer
 /// with its refund, a session batch, are signed by live sessions alone: each quoted
-/// within 20k of its run's limit, the session rules' check included, and lands at
-/// its quoted limit.
+/// at least its run's limit, the session rules' check included, and within 45k of it,
+/// and lands at its quoted limit.
 #[tokio::test]
 async fn session_batches_are_quoted_within_the_gas_margin() {
     let o = Onboarding::new(true).await;
@@ -323,7 +323,7 @@ async fn session_batches_are_quoted_within_the_gas_margin() {
         let run = o.limit(&data, U256::ZERO).await;
         let over = q.gas_limit.checked_sub(run);
         assert!(
-            over.is_some_and(|g| g < 20_000),
+            over.is_some_and(|g| g < 45_000),
             "{} for {run}",
             q.gas_limit
         );

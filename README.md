@@ -146,8 +146,10 @@ batch's `at`, at most `session_gas_limit` (`/v1/config`'s
 `sessionGasLimit`), its refund calls `(relayer, R, "")`
 anywhere in it and summed. Anything else is `SignInMissing`, quoted or
 relayed. A below-quorum draft's dummy signature stops its run before the
-session rules' check, so a quote adds that check's gas, measured per batch and
-per call, for a draft that carries call proofs.
+session rules' check, so a quote adds that check's gas for a draft that carries
+call proofs: `WalletGas::rules` from libid-contracts' wallet gas snapshot, a native
+refund's and each further call's, which a deeper scope proof or a larger call
+exceeds.
 
 A quote's `minRefund` is the gas price; the client signs a refund of at least
 `value + minRefund + surcharge + debt`, `debt` its identity's, and a send's fee

@@ -56,16 +56,6 @@ use crate::{
 /// A call's extra gas for sending value (`CALL`'s value transfer).
 const CALL_VALUE: u64 = 9_000;
 
-/// The session rules' check of a below-quorum batch, which its draft's failing
-/// signature never reaches: this, and [`RULES_PER_CALL`] a call, before the run's
-/// margin. Measured on anvil at libID-contracts 392ace7, at its 25% margin: a refund's
-/// relay limit 41k over its draft's quote, a transfer and a refund's 83k.
-const RULES: u64 = 3_000;
-
-/// The session rules' check of each call of a below-quorum batch: its proof and its
-/// allowance's counter.
-const RULES_PER_CALL: u64 = 33_000;
-
 /// A batch to quote: its data carries a well-formed dummy signature for every signer.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -233,7 +223,7 @@ fn unmeasured(
     let transfers = refunds.clone().filter(|r| r.is_zero()).count() as u64 * CALL_VALUE;
     let rules = match authorization.calls.is_empty() {
         true => 0,
-        false => RULES + RULES_PER_CALL * call_gas.len() as u64,
+        false => costs.rules(call_gas.len() as u64),
     };
     costs.verify_tail()
         + rules
