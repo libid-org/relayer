@@ -542,9 +542,9 @@ async fn a_stranger_learns_nothing_of_a_queued_batch() {
 /// deadline, by a 0-value self-send at its nonce, +10% on both fees and its cap at least
 /// twice the base fee. Lost by the node with the base fee below its cap, that cancel is
 /// sent again; above it, a new one is signed. `cancelled`, its id is not queued again,
-/// its cost is added to its identity's debt, and its row is busy until
-/// `receipt_lag_blocks` pass; then the next onboarding repays it. A cancel of a repay
-/// is not a failed repay.
+/// its cost is the relayer's, not its identity's debt, and its row is busy until
+/// `receipt_lag_blocks` pass; then the next onboarding repays the debt. A cancel of a
+/// repay is not a failed repay, and repays nothing.
 #[tokio::test]
 async fn a_send_priced_out_is_cancelled_when_its_window_ends() {
     let (o, path) = (Onboarding::new(true).await, db("cancel"));
@@ -593,10 +593,11 @@ async fn a_send_priced_out_is_cancelled_when_its_window_ends() {
     assert!(tip(&raised) * 10 >= tip(&cancel) * 11);
     let landed = o.receipt(report.tx_hashes[2]).await;
     let cost = U256::from(landed.gas_used) * U256::from(landed.effective_gas_price);
+    let stats = relayer::stats::stats(&path).unwrap();
     assert_eq!(
-        relayer::stats::stats(&path).unwrap().debt,
-        owed + cost,
-        "not the cancel's"
+        (stats.debt, stats.spent, stats.repaid),
+        (owed, cost, U256::ZERO),
+        "not the relayer's"
     );
     let ledger = rusqlite::Connection::open(&path).unwrap();
     let failed: u64 = ledger
@@ -718,8 +719,9 @@ async fn a_foreign_transaction_at_a_stored_nonce_pauses_sending() {
 /// no longer covers fails a send for `value + limit × floor + k × U`; one it covers
 /// sends. A balance below a send's worst cost fails it unpaused, and one of exactly
 /// `gasLimit × maxFeePerGas + k × U + value` sends, within the refund's L1 part, and
-/// is the relayer's charge when its receipt does not parse. A debt that leaves the
-/// refund just its check's price lowers the cap by the bound's rise.
+/// is the relayer's charge when its receipt does not parse, which clears the debt it
+/// repays. A debt that leaves the refund just its check's price lowers the cap by the
+/// bound's rise.
 #[tokio::test]
 async fn a_balance_of_the_worst_cost_sends_on_an_op_stack_chain() {
     let o = Onboarding::new(true).await;
@@ -792,7 +794,7 @@ async fn a_balance_of_the_worst_cost_sends_on_an_op_stack_chain() {
     let stats = relayer::stats::stats(&path).unwrap();
     assert_eq!(
         (stats.spent, stats.debt),
-        (worst - o.value, owed),
+        (worst - o.value, U256::ZERO),
         "not the send's worst without its value"
     );
     o.assert_within_refund(&hashes, k_u * U256::from(2)).await;
@@ -1632,12 +1634,14 @@ async fn a_send_dropped_mid_broadcast_is_committed() {
 }
 
 /// A send landed unrefunded whose balances stay unread past `receipt_lag_blocks` is
-/// charged its cost to the relayer, not its identity: the wallet's next onboarding
-/// owes nothing.
+/// charged its cost to the relayer, not its identity: the debt it was admitted to
+/// repay is cleared, it is no failed repay, and the wallet's next batch owes nothing.
 #[tokio::test]
 async fn unread_balances_charge_their_cost() {
     let (o, path) = (Onboarding::new(true).await, db("unread"));
     let (r, mode) = o.armable(&path).await;
+    let owed = U256::from(1_000_000_000u64);
+    owe(&path, (o.create.platform_id, o.create.id_node), owed);
     o.owner.anvil_set_auto_mine(false).await.unwrap();
     let id = o.queue(&r).await;
     r.tick().await.unwrap();
@@ -1652,9 +1656,17 @@ async fn unread_balances_charge_their_cost() {
     let cost = U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price);
     let stats = relayer::stats::stats(&path).unwrap();
     assert_eq!(
-        (stats.debt, stats.spent),
-        (U256::ZERO, cost),
+        (stats.debt, stats.spent, stats.repaid),
+        (U256::ZERO, cost, U256::ZERO),
         "not the relayer's"
+    );
+    let ledger = rusqlite::Connection::open(&path).unwrap();
+    let failed: u64 = ledger
+        .query_row("SELECT failed_repays FROM nodes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        failed, 0,
+        "an unattributed charge counted as a failed repay"
     );
     o.set_code(o.wallet, "").await;
     let again = o.batch(o.repay(o.refund() + U256::ONE));

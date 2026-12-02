@@ -4,10 +4,10 @@ CREATE TABLE identities (platform BLOB NOT NULL, id_node BLOB NOT NULL,
     repay INTEGER NOT NULL, client_key TEXT, deadline INTEGER NOT NULL,
     status TEXT NOT NULL, at INTEGER NOT NULL DEFAULT (unixepoch()), nonce INTEGER,
     hashes BLOB, signed_at INTEGER, worst BLOB, spent BLOB, refunded BLOB, loss BLOB,
-    unpaid INTEGER, block INTEGER, block_hash BLOB, reverted INTEGER, failure TEXT,
+    unpaid INTEGER, unattributed INTEGER, block INTEGER, block_hash BLOB, reverted INTEGER, failure TEXT,
     tx TEXT NOT NULL, send BLOB, cancel BLOB, detail BLOB, PRIMARY KEY (platform, id_node),
     CHECK ((loss IS NULL) = (spent IS NULL) AND (loss IS NULL) = (refunded IS NULL)
-        AND (loss IS NULL) = (unpaid IS NULL)));
+        AND (loss IS NULL) = (unpaid IS NULL) AND (loss IS NULL) = (unattributed IS NULL)));
 CREATE INDEX identities_status ON identities (status);
 CREATE TABLE nonce (next INTEGER NOT NULL);
 CREATE TABLE ledger (spent BLOB NOT NULL, repaid BLOB NOT NULL, debt BLOB NOT NULL);

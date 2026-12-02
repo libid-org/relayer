@@ -2,9 +2,9 @@
 //! send and cancels, and what it cost and repaid; sent one at a time by the one writer
 //! of the key's nonces, each at a pinned block, watched to a receipt, and cancelled
 //! when its inclusion window ends. A charged row goes `receipt_lag_blocks` after its
-//! receipt. Each charge is booked in the ledger and, unless the relayer cannot tell
-//! what landed, in its identity's debt, which the identity repays before it is
-//! sponsored again.
+//! receipt. Each charge is booked in the ledger and, unless it is a cancel or the
+//! relayer cannot tell what landed, in its identity's debt, which the identity repays
+//! before it is sponsored again.
 
 use std::{
     collections::{
@@ -139,6 +139,9 @@ struct Charge {
     loss: U256,
     /// It ran and did not repay: it reverted or skipped its refund.
     unpaid: bool,
+    /// The relayer cannot tell what landed: the debt its row was admitted to repay is
+    /// taken as repaid.
+    unattributed: bool,
 }
 
 impl Charge {
@@ -150,15 +153,24 @@ impl Charge {
             refunded,
             loss,
             unpaid,
+            unattributed: false,
         }
     }
 
-    /// A charge the relayer bears, as it cannot tell what landed: the ledger's spent
-    /// alone.
+    /// A charge the relayer bears, a cancel's: the ledger's spent alone.
     fn relayers(spent: U256) -> Self {
         Self {
             spent,
             ..Self::default()
+        }
+    }
+
+    /// A charge the relayer bears as it cannot tell what landed, which clears the debt
+    /// its row was admitted to repay.
+    fn unattributed(spent: U256) -> Self {
+        Self {
+            unattributed: true,
+            ..Self::relayers(spent)
         }
     }
 
@@ -169,7 +181,11 @@ impl Charge {
             spent: self.spent,
             repaid: self.refunded,
             raised: self.loss,
-            cleared: if refunded { owed } else { U256::ZERO },
+            cleared: if refunded || self.unattributed {
+                owed
+            } else {
+                U256::ZERO
+            },
             repays: refunded.into(),
             failed_repays: (repay && self.unpaid).into(),
         }
@@ -764,7 +780,8 @@ impl<P: Provider> Relayer<P> {
     /// `R - value` refunded when the key's balance over its block rose by at least
     /// `R - value - cost`, whoever's copy of the batch paid it. `None` while the
     /// balances are unread, until `receipt_lag_blocks` past its block, then its gas and
-    /// L1 fee, the relayer's own. A send not refunded is unpaid; a cancel is not.
+    /// L1 fee, unattributed. A cancel is the relayer's own; a send not refunded is
+    /// unpaid.
     async fn loss(
         &self,
         cancel: bool,
@@ -776,7 +793,7 @@ impl<P: Provider> Relayer<P> {
         let gas = U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price);
         let cost = gas + l1_fee(receipt).map_err(unreadable)?;
         if cancel {
-            return Ok(Some(Charge::owed(cost, U256::ZERO, false)));
+            return Ok(Some(Charge::relayers(cost)));
         }
         let value = match receipt.status() {
             true => TxEnvelope::decode_2718(&mut &send[..])
@@ -794,7 +811,7 @@ impl<P: Provider> Relayer<P> {
             Err(e) => {
                 let hash = receipt.transaction_hash;
                 tracing::warn!("{hash} charged to the relayer: {e}");
-                Some(Charge::relayers(cost))
+                Some(Charge::unattributed(cost))
             }
         })
     }
@@ -1003,7 +1020,7 @@ impl<P: Provider> Relayer<P> {
         self.charge_worst(id, &e).map(|()| None)
     }
 
-    /// Charge `id` to the relayer at its stored worst less its value, which a landed
+    /// Charge `id` unattributed at its stored worst less its value, which a landed
     /// send to a vouched wallet cannot lose; at its whole worst once a cancel, which
     /// sends no value, may have landed. With no receipt recorded, it fails as `Node`.
     fn charge_worst(&self, id: B256, e: &Error) -> Result<(), Error> {
@@ -1028,7 +1045,7 @@ impl<P: Provider> Relayer<P> {
              detail = iif(block IS NULL, ?3, detail) WHERE id = ?1",
             params![&id[..], failure, detail],
         )?;
-        let charge = Charge::relayers(worst.saturating_sub(value));
+        let charge = Charge::unattributed(worst.saturating_sub(value));
         self.book(&db, id, Some(charge))?;
         Ok(db.commit()?)
     }
@@ -1251,8 +1268,8 @@ impl<P: Provider> Relayer<P> {
         charge: Option<Charge>,
     ) -> Result<(), Error> {
         let sql =
-            "SELECT spent, refunded, loss, unpaid, owed, platform, id_node, repay, \
-                   client_key FROM identities WHERE id = ?1";
+            "SELECT spent, refunded, loss, unpaid, unattributed, owed, platform, id_node, \
+                   repay, client_key FROM identities WHERE id = ?1";
         let row = |r: &Row| {
             let old = match r.get::<_, Option<bool>>(3)? {
                 Some(unpaid) => Some(Charge {
@@ -1260,11 +1277,12 @@ impl<P: Provider> Relayer<P> {
                     refunded: u256(r, 1)?,
                     loss: u256(r, 2)?,
                     unpaid,
+                    unattributed: r.get(4)?,
                 }),
                 None => None,
             };
-            let node = (r.get::<_, Vec<u8>>(5)?, r.get::<_, Vec<u8>>(6)?);
-            Ok((old, u256(r, 4)?, node, r.get(7)?, r.get(8)?))
+            let node = (r.get::<_, Vec<u8>>(6)?, r.get::<_, Vec<u8>>(7)?);
+            Ok((old, u256(r, 5)?, node, r.get(8)?, r.get(9)?))
         };
         let (old, owed, (platform, id_node), repay, client): (
             _,
@@ -1319,16 +1337,18 @@ impl<P: Provider> Relayer<P> {
                 params![client, self.config.loss_hold.as_secs()],
             )?;
         }
-        let row =
-            charge.map(|c| (words(c.spent), words(c.refunded), words(c.loss), c.unpaid));
-        let (spent, refunded, loss, unpaid) = match row {
-            Some((s, r, l, u)) => (Some(s), Some(r), Some(l), Some(u)),
-            None => (None, None, None, None),
+        let row = charge.map(|c| {
+            let flags = (c.unpaid, c.unattributed);
+            (words(c.spent), words(c.refunded), words(c.loss), flags)
+        });
+        let (spent, refunded, loss, unpaid, unattributed) = match row {
+            Some((s, r, l, (u, a))) => (Some(s), Some(r), Some(l), Some(u), Some(a)),
+            None => (None, None, None, None, None),
         };
         db.execute(
-            "UPDATE identities SET spent = ?2, refunded = ?3, loss = ?4, unpaid = ?5 \
-             WHERE id = ?1",
-            params![&id[..], spent, refunded, loss, unpaid],
+            "UPDATE identities SET spent = ?2, refunded = ?3, loss = ?4, unpaid = ?5, \
+             unattributed = ?6 WHERE id = ?1",
+            params![&id[..], spent, refunded, loss, unpaid, unattributed],
         )?;
         Ok(())
     }

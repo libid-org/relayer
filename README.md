@@ -41,10 +41,12 @@ failed one an hour after it failed.
   `R - value` when the key's balance over the send's block shows the refund
   landed, so it counts the surplus of every landed batch. A send that reverted
   because a copy of its batch landed first in that block is refunded too. A loss, what was spent beyond what was repaid, adds to the identity's
-  debt; a landed refund clears the debt it was admitted to repay. A charge the
-  relayer cannot attribute, its balances unread `receipt_lag_blocks` after its
-  receipt or its receipt unparsed, adds to `spent` alone: the relayer's loss,
-  which the surcharge spreads. A charge a reorg replaces is subtracted first,
+  debt; a landed refund clears the debt it was admitted to repay. A cancel,
+  the relayer's own send priced out of its window, adds to `spent` alone: the
+  relayer's loss, which the surcharge spreads. So does a charge the relayer
+  cannot attribute, its balances unread `receipt_lag_blocks` after its receipt
+  or its receipt unparsed, which also clears the debt its batch was admitted
+  to repay: the doubt goes to the identity. A charge a reorg replaces is subtracted first,
   from the debt, the ledger, and whether the identity repaid or failed a repay.
 - Quoted or relayed, an identity with a debt is `DebtOwed` (`args.debt`) for
   any batch but a repay batch: a session batch of refund calls only, at most
