@@ -521,6 +521,11 @@ impl Onboarding {
         self.request_at(&data, q.gas_limit).await
     }
 
+    /// The wallet's genesis identity.
+    fn identity(&self) -> (B256, B256) {
+        (self.create.platform_id, self.create.id_node)
+    }
+
     async fn start(&self, db: &Path) -> Result<Relayer<DynProvider>, String> {
         let started = Relayer::start(self.relayer.clone(), self.config(), db).await;
         started.map_err(|e| e.to_string())
@@ -681,6 +686,18 @@ fn owe(path: &Path, (platform, id_node): (B256, B256), debt: U256) {
         .unwrap();
     let total = debts(path).to_be_bytes::<32>();
     ledger.execute("UPDATE ledger SET debt = ?1", [total]).unwrap();
+}
+
+/// The identities' repays that ran unpaid, in the ledger at `path`.
+fn failed_repays(path: &Path) -> u64 {
+    let ledger = rusqlite::Connection::open(path).unwrap();
+    let sql = "SELECT coalesce(sum(failed_repays), 0) FROM nodes";
+    ledger.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// What `receipt`'s gas cost: its gas used at its price.
+fn gas_cost(receipt: &TransactionReceipt) -> U256 {
+    U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price)
 }
 
 /// The terms of an identity that owes nothing, with no surcharge.

@@ -515,7 +515,7 @@ async fn one_identity_is_sent_one_batch_at_a_time() {
         "{refused:?}"
     );
     let receipt = o.receipt(hash).await;
-    let gas = U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price);
+    let gas = gas_cost(&receipt);
     let after = o.owner.get_balance(o.relayer_address).await.unwrap();
     assert_eq!(after, before + o.refund() - o.value - gas);
 }
@@ -550,7 +550,7 @@ async fn a_send_priced_out_is_cancelled_when_its_window_ends() {
     let (o, path) = (Onboarding::new(true).await, db("cancel"));
     let r = o.start(&path).await.unwrap();
     let owed = U256::from(1_000_000_000u64);
-    owe(&path, (o.create.platform_id, o.create.id_node), owed);
+    owe(&path, o.identity(), owed);
     let m = o.config().max_fee_percent.into();
     let (id, request, sent, _) = o.priced_out(&r, m).await;
     let latest = o.owner.get_block_by_number(Default::default()).await;
@@ -599,11 +599,11 @@ async fn a_send_priced_out_is_cancelled_when_its_window_ends() {
         (owed, cost, U256::ZERO),
         "not the relayer's"
     );
-    let ledger = rusqlite::Connection::open(&path).unwrap();
-    let failed: u64 = ledger
-        .query_row("SELECT failed_repays FROM nodes", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(failed, 0, "a cancelled repay counted as failed");
+    assert_eq!(
+        failed_repays(&path),
+        0,
+        "a cancelled repay counted as failed"
+    );
     let retry = o.onboard(&r, o.longest() - 1).await;
     let busy = matches!(retry, Err(Refusal::IdentityBusy { id: busy }) if busy == id);
     assert!(busy, "{retry:?}");
@@ -756,10 +756,7 @@ async fn a_balance_of_the_worst_cost_sends_on_an_op_stack_chain() {
     assert_eq!(refund, o.refund());
     oracle(10 * gwei).await;
     // The debt that leaves `R - value` exactly the check's price.
-    let (net, identity) = (
-        o.refund() - o.value,
-        (o.create.platform_id, o.create.id_node),
-    );
+    let (net, identity) = (o.refund() - o.value, o.identity());
     owe(&path, identity, net);
     let priced = r.relay(&request).await;
     let Err(Refusal::RefundTooLow { required: due, .. }) = priced else {
@@ -878,7 +875,7 @@ async fn a_transaction_removed_by_evm_revert_is_sent_again() {
     };
     let cost = async || {
         let receipt = o.receipt(hashes[0]).await;
-        U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price)
+        gas_cost(&receipt)
     };
     let net = o.refund() - o.value;
     assert_eq!(booked(), (cost().await, net));
@@ -1290,8 +1287,7 @@ async fn a_loss_is_pending_until_its_balances_are_read() {
         r.tick().await.unwrap();
         assert_eq!(pending(), 0, "uncharged");
         let receipt = o.receipt(report.tx_hashes[0]).await;
-        let unrefunded =
-            U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price);
+        let unrefunded = gas_cost(&receipt);
         let stats = relayer::stats::stats(&path).unwrap();
         let repaid = if read {
             o.refund() - o.value
@@ -1641,7 +1637,7 @@ async fn unread_balances_charge_their_cost() {
     let (o, path) = (Onboarding::new(true).await, db("unread"));
     let (r, mode) = o.armable(&path).await;
     let owed = U256::from(1_000_000_000u64);
-    owe(&path, (o.create.platform_id, o.create.id_node), owed);
+    owe(&path, o.identity(), owed);
     o.owner.anvil_set_auto_mine(false).await.unwrap();
     let id = o.queue(&r).await;
     r.tick().await.unwrap();
@@ -1653,19 +1649,16 @@ async fn unread_balances_charge_their_cost() {
     r.tick().await.unwrap();
     mode.store(0, Ordering::Relaxed);
     let receipt = o.receipt(report.tx_hashes[0]).await;
-    let cost = U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price);
+    let cost = gas_cost(&receipt);
     let stats = relayer::stats::stats(&path).unwrap();
     assert_eq!(
         (stats.debt, stats.spent, stats.repaid),
         (U256::ZERO, cost, U256::ZERO),
         "not the relayer's"
     );
-    let ledger = rusqlite::Connection::open(&path).unwrap();
-    let failed: u64 = ledger
-        .query_row("SELECT failed_repays FROM nodes", [], |r| r.get(0))
-        .unwrap();
     assert_eq!(
-        failed, 0,
+        failed_repays(&path),
+        0,
         "an unattributed charge counted as a failed repay"
     );
     o.set_code(o.wallet, "").await;
@@ -1687,7 +1680,7 @@ async fn a_loss_counts_the_receipts_l1_fee() {
     let reverted = |s: &Status| matches!(s, Status::Included { reverted: true, .. });
     let report = o.settle(&r, id, reverted).await;
     let receipt = o.receipt(report.tx_hashes[0]).await;
-    let gas = U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price);
+    let gas = gas_cost(&receipt);
     let lost = relayer::stats::stats(&path).unwrap().debt;
     assert_eq!(lost, gas + U256::ONE, "not its gas and l1Fee");
 }

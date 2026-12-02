@@ -581,7 +581,7 @@ async fn an_existing_wallet_relays_and_a_skipped_refund_costs_gas_and_value() {
     assert_eq!(tx.inner.value(), o.value, "not the login's fee fronted");
     let receipt = o.owner.get_transaction_receipt(report.tx_hashes[0]).await;
     let receipt = receipt.unwrap().unwrap();
-    let gas = U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price);
+    let gas = gas_cost(&receipt);
     let after = o.owner.get_balance(o.relayer_address).await.unwrap();
     let lost = gas + o.value;
     assert_eq!(before - after, lost, "not the send's gas and value");
@@ -842,7 +842,7 @@ async fn a_debt_is_repaid_before_session_batches_fill_their_window() {
         .await
         .unwrap();
     let debt = U256::from(CLAIMED / 1000);
-    owe(&path, (o.create.platform_id, o.create.id_node), debt);
+    owe(&path, o.identity(), debt);
     let draft = async |b: &Batch<'_>| Draft {
         wallet: o.wallet,
         create: None,

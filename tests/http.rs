@@ -211,7 +211,7 @@ async fn cost(o: &Onboarding, status: &Value) -> U256 {
         .await
         .unwrap()
         .unwrap();
-    U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price)
+    gas_cost(&receipt)
 }
 
 fn name(body: &Value) -> &str {
@@ -553,7 +553,7 @@ async fn a_loss_is_owed_until_an_onboarding_repays_it() {
         o.value + U256::from(CLAIMED / 100),
         U256::from(CLAIMED / 100),
     );
-    owe(&path, (o.create.platform_id, o.create.id_node), debt);
+    owe(&path, o.identity(), debt);
     let signing_in = async |n, refund| {
         let k = PrivateKeySigner::random();
         let calls = vec![o.login(&key_of(&k), n), o.repay(refund)];
@@ -791,11 +791,7 @@ impl Server {
 async fn a_repay_a_stranger_lands_first_does_not_end_sponsorship() {
     let (o, path) = (Onboarding::new(true).await, db("copied-repay"));
     let s = Server::start(&o, o.config(), &path, Duration::from_secs(3600)).await;
-    owe(
-        &path,
-        (o.create.platform_id, o.create.id_node),
-        U256::from(LINK_FEE),
-    );
+    owe(&path, o.identity(), U256::from(LINK_FEE));
     let request = o.request_for(&o.onboarding()).await;
     s.copied_ahead(&o, &request, None).await;
     s.past_lag(&o).await;
