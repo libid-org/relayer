@@ -181,11 +181,11 @@ pub struct Config {
     pub min_balance: U256,
     /// The ticks in a row a node error on the oldest queued request's run holds the
     /// queue before the request fails as `Node`; and a receipt in flight that does not
-    /// parse, before it is charged as an unrefunded loss at its worst cost.
+    /// parse, before it is charged to the relayer at its worst cost.
     pub node_error_ticks: u32,
     /// The blocks our nonce may stay mined with no receipt of ours, as from a lagging
     /// node, before sending pauses; and a receipt's loss stays pending for the key's
-    /// balances before it is charged as unrefunded.
+    /// balances before its cost is charged to the relayer.
     pub receipt_lag_blocks: u64,
     /// The surcharge, in percent of the price, while the ledger's spent exceeds its
     /// repaid.
