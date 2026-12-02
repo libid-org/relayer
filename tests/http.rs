@@ -796,3 +796,36 @@ async fn a_request_that_fails_unsent_spends_none_of_its_clients_window() {
     let (code, served) = s.relay_from(&fresh, a).await;
     assert_eq!(code, 202, "nothing was sent, yet: {served}");
 }
+
+/// A request that failed unsent, checked and queued again, counts its gas in its
+/// client's windows once.
+#[tokio::test]
+async fn a_failed_request_queued_again_counts_its_gas_once() {
+    let (o, path) = (Onboarding::new(true).await, db("recounted"));
+    let config = Config {
+        per_ip: Some(relayer::config::PER_IP_GAS.parse().unwrap()),
+        ..o.config()
+    };
+    let s = Server::start(&o, config, &path, Duration::from_secs(3600)).await;
+    let a = Some("203.0.113.7");
+    let ledger = rusqlite::Connection::open(&path).unwrap();
+    let units = || {
+        let sql = "SELECT units FROM windows ORDER BY window_secs";
+        let mut units = ledger.prepare(sql).unwrap();
+        let units = units.query_map([], |r| r.get::<_, u64>(0)).unwrap();
+        units.map(Result::unwrap).collect::<Vec<_>>()
+    };
+    let request = o.request_for(&o.onboarding()).await;
+    let (code, accepted) = s.relay_from(&request, a).await;
+    assert_eq!(code, 202, "{accepted}");
+    let once = units();
+    let funded = o.owner.get_balance(o.relayer_address).await.unwrap();
+    o.set_balance(o.relayer_address, U256::ONE).await;
+    s.service.tick().await;
+    let status = format!("/v1/relay/{}", accepted["id"].as_str().unwrap());
+    let (_, failed) = s.call(&status, None).await;
+    assert_eq!(failed["error"]["name"], "RelayerUnderfunded", "{failed}");
+    o.set_balance(o.relayer_address, funded).await;
+    assert_eq!(s.relay_from(&request, a).await.0, 202);
+    assert_eq!(units(), once, "counted twice");
+}

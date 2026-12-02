@@ -163,7 +163,9 @@ over a full one a relay is `WindowFull` until it ends (`args.until`). With
 `BadRequest`; every batch counts in its client's windows, `per_ip_gas`, and
 one that does not repay holds its client for `loss_hold`, refusing
 identities that never repaid a batch as `ClientHeld` (`args.until`). Off, no
-header is read and nothing is held per IP.
+header is read and nothing is held per IP. A request that fails before its
+send takes its gas back out of the windows it counted in, so checking it again
+counts it once.
 
 A login in the wallet's
 own batch names the wallet as its submitter. A login at the head of the

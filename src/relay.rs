@@ -221,7 +221,7 @@ const NODE_GAS: &str = "node-gas";
 const IP_GAS: &str = "ip-gas";
 
 /// The schema version, `PRAGMA user_version`, a database must have.
-const VERSION: i32 = 8;
+const VERSION: i32 = 9;
 
 /// The tables, created in a new database.
 const SCHEMA: &str = include_str!("schema.sql");
@@ -504,12 +504,15 @@ impl<P: Provider> Relayer<P> {
             }
         }
         let gas = checked.tx.gas.unwrap_or_default();
+        // Counts of an earlier attempt of the same id stay spent.
+        let forget = "DELETE FROM counted WHERE id = ?1";
+        db.execute(forget, [&id[..]]).map_err(node)?;
         if checked.kind.windowed() {
             let key = format!("{platform}:{id_node}");
-            count(&db, (&key, NODE_GAS), &self.config.per_node, gas, now)?;
+            count(&db, id, (&key, NODE_GAS), &self.config.per_node, gas, now)?;
         }
         if let (Some(key), Some(limits)) = (&client, &self.config.per_ip) {
-            count(&db, (key, IP_GAS), limits, gas, now)?;
+            count(&db, id, (key, IP_GAS), limits, gas, now)?;
         }
         let row = params![
             &platform[..],
@@ -683,10 +686,14 @@ impl<P: Provider> Relayer<P> {
                 FAILED_KEPT.as_secs()
             ],
         )?;
-        tx.execute(
-            "DELETE FROM windows WHERE window_start + window_secs <= unixepoch()",
-            [],
-        )?;
+        for table in ["windows", "counted"] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE window_start + window_secs <= unixepoch()"
+                ),
+                [],
+            )?;
+        }
         tx.execute("DELETE FROM ip_holds WHERE until <= unixepoch()", [])?;
         Ok(tx.commit()?)
     }
@@ -1199,7 +1206,8 @@ impl<P: Provider> Relayer<P> {
     }
 
     /// Move `id` to `status`, with a receipt and its charge booked in place of the one
-    /// before, or a failure; the row's time when the status changes, and whether it did.
+    /// before, or a failure, which sent nothing and releases the gas its windows
+    /// counted; the row's time when the status changes, and whether it did.
     fn set_status(
         &self,
         id: B256,
@@ -1226,6 +1234,9 @@ impl<P: Provider> Relayer<P> {
             params![&id[..], status, block, reverted, failure, detail, hash],
         )?;
         self.book(&db, id, charge.flatten())?;
+        if failed.is_some() {
+            release(&db, id)?;
+        }
         db.commit()?;
         Ok(was != status)
     }
@@ -1385,11 +1396,12 @@ pub(crate) fn debt(db: &Connection) -> Result<U256, Error> {
     Ok(db.query_row("SELECT debt FROM ledger", [], |r| u256(r, 0))?)
 }
 
-/// Count `gas` in each of `key`'s `dimension` windows `now` falls in, unless one has no
-/// room for it: `WindowFull` until that window ends.
+/// Count `gas` of request `id` in each of `key`'s `dimension` windows `now` falls in,
+/// unless one has no room for it: `WindowFull` until that window ends.
 #[allow(clippy::result_large_err)] // the `Refusal` that `relay` returns
 fn count(
     db: &Connection,
+    id: B256,
     (key, dimension): (&str, &str),
     limits: &WindowLimits,
     gas: u64,
@@ -1413,7 +1425,26 @@ fn count(
             params![key, dimension, w.secs, w.start, gas],
         )
         .map_err(node)?;
+        db.execute(
+            "INSERT INTO counted (id, client_key, dimension, window_secs, window_start, \
+             units) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![&id[..], key, dimension, w.secs, w.start, gas],
+        )
+        .map_err(node)?;
     }
+    Ok(())
+}
+
+/// Take the gas [`count`] counted for `id` back out of its windows.
+fn release(db: &Connection, id: B256) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE windows SET units = max(windows.units - c.units, 0) FROM counted c \
+         WHERE c.id = ?1 AND windows.client_key = c.client_key \
+         AND windows.dimension = c.dimension AND windows.window_secs = c.window_secs \
+         AND windows.window_start = c.window_start",
+        [&id[..]],
+    )?;
+    db.execute("DELETE FROM counted WHERE id = ?1", [&id[..]])?;
     Ok(())
 }
 

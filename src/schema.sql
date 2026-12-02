@@ -18,4 +18,7 @@ CREATE TABLE nodes (platform BLOB NOT NULL, id_node BLOB NOT NULL, debt BLOB NOT
 CREATE TABLE windows (client_key TEXT NOT NULL, dimension TEXT NOT NULL,
     window_secs INTEGER NOT NULL, window_start INTEGER NOT NULL, units INTEGER NOT NULL,
     PRIMARY KEY (client_key, dimension, window_secs, window_start));
+CREATE TABLE counted (id BLOB NOT NULL, client_key TEXT NOT NULL, dimension TEXT NOT NULL,
+    window_secs INTEGER NOT NULL, window_start INTEGER NOT NULL, units INTEGER NOT NULL);
+CREATE INDEX counted_id ON counted (id);
 CREATE TABLE ip_holds (client_key TEXT PRIMARY KEY, until INTEGER NOT NULL);
