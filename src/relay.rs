@@ -1258,106 +1258,37 @@ impl<P: Provider> Relayer<P> {
         Ok(was != status)
     }
 
-    /// Book `charge` as `id`'s, in place of the one booked before: the row's charge,
-    /// and the [`Effect`] of the new one less the old's on the ledger and its
-    /// identity; and, for an unpaid one, its client's IP held for `loss_hold` from the
-    /// row's first unpaid charge.
+    /// Book `charge` as `id`'s in place of the one booked before: the [`Effect`] of
+    /// the new less the old's on its identity and the ledger, its client's IP held
+    /// when it is unpaid, and the row's charge.
     fn book(
         &self,
         db: &Connection,
         id: B256,
         charge: Option<Charge>,
     ) -> Result<(), Error> {
-        let sql =
-            "SELECT spent, refunded, loss, unpaid, unattributed, owed, platform, id_node, \
-                   repay, client_key FROM identities WHERE id = ?1";
+        let sql = format!(
+            "SELECT {CHARGE}, owed, repay, platform, id_node, client_key \
+             FROM identities WHERE id = ?1"
+        );
         let row = |r: &Row| {
-            let old = match r.get::<_, Option<bool>>(3)? {
-                Some(unpaid) => Some(Charge {
-                    spent: u256(r, 0)?,
-                    refunded: u256(r, 1)?,
-                    loss: u256(r, 2)?,
-                    unpaid,
-                    unattributed: r.get(4)?,
-                }),
-                None => None,
-            };
-            let node = (r.get::<_, Vec<u8>>(6)?, r.get::<_, Vec<u8>>(7)?);
-            Ok((old, u256(r, 5)?, node, r.get(8)?, r.get(9)?))
+            let node = (r.get(7)?, r.get(8)?);
+            Ok((booked(r, 0)?, u256(r, 5)?, r.get(6)?, node, r.get(9)?))
         };
-        let (old, owed, (platform, id_node), repay, client): (
-            _,
-            _,
-            _,
-            bool,
-            Option<String>,
-        ) = db.query_row(sql, [&id[..]], row)?;
+        let (old, owed, repay, node, client): (_, _, bool, Node, Option<String>) =
+            db.query_row(&sql, [&id[..]], row)?;
         if old.is_none() && charge.is_none() {
             return Ok(());
         }
         let effect =
             |c: Option<Charge>| c.map(|c| c.effect(owed, repay)).unwrap_or_default();
         let (old, new) = (effect(old), effect(charge));
-        let node = params![platform, id_node];
-        db.execute(
-            "INSERT OR IGNORE INTO nodes (platform, id_node, debt) \
-             VALUES (?1, ?2, zeroblob(32))",
-            node,
-        )?;
-        let sql = "SELECT debt FROM nodes WHERE platform = ?1 AND id_node = ?2";
-        let was = db.query_row(sql, node, |r| u256(r, 0))?;
-        let debt = rebook(was, (old.raised, old.cleared), (new.raised, new.cleared));
-        db.execute(
-            "UPDATE nodes SET debt = ?3, repays = repays + ?4, \
-             failed_repays = failed_repays + ?5 WHERE platform = ?1 AND id_node = ?2",
-            params![
-                platform,
-                id_node,
-                debt.to_be_bytes::<32>(),
-                new.repays - old.repays,
-                new.failed_repays - old.failed_repays
-            ],
-        )?;
-        let sql = "SELECT spent, repaid, debt FROM ledger";
-        let ledger = |r: &Row| Ok((u256(r, 0)?, u256(r, 1)?, u256(r, 2)?));
-        let (spent, repaid, total) = db.query_row(sql, [], ledger)?;
-        let none = U256::ZERO;
-        let words = |w: U256| w.to_be_bytes::<32>();
-        db.execute(
-            "UPDATE ledger SET spent = ?1, repaid = ?2, debt = ?3",
-            [
-                words(rebook(spent, (old.spent, none), (new.spent, none))),
-                words(rebook(repaid, (old.repaid, none), (new.repaid, none))),
-                words(total.saturating_add(debt).saturating_sub(was)),
-            ],
-        )?;
+        let debt = book_node(db, &node, &old, &new)?;
+        book_ledger(db, &old, &new, debt)?;
         if let Some(client) = client.filter(|_| charge.is_some_and(|c| c.unpaid)) {
-            let until: u64 = db.query_row(
-                "UPDATE identities SET held_until = coalesce(held_until, unixepoch() + ?2) \
-                 WHERE id = ?1 RETURNING held_until",
-                params![&id[..], self.config.loss_hold.as_secs()],
-                first,
-            )?;
-            db.execute(
-                "INSERT INTO ip_holds (client_key, until) VALUES (?1, ?2) \
-                 ON CONFLICT (client_key) DO UPDATE SET until = max(until, excluded.until)",
-                params![client, until],
-            )?;
+            hold(db, id, &client, self.config.loss_hold)?;
         }
-        let row = charge.map(|c| {
-            let flags = (c.unpaid, c.unattributed);
-            (words(c.spent), words(c.refunded), words(c.loss), flags)
-        });
-        let (spent, refunded, loss, unpaid, unattributed) = match row {
-            Some((s, r, l, (u, a))) => (Some(s), Some(r), Some(l), Some(u), Some(a)),
-            None => (None, None, None, None, None),
-        };
-        db.execute(
-            "UPDATE identities SET spent = ?2, refunded = ?3, loss = ?4, unpaid = ?5, \
-             unattributed = ?6 WHERE id = ?1",
-            params![&id[..], spent, refunded, loss, unpaid, unattributed],
-        )?;
-        Ok(())
+        store(db, id, charge)
     }
 
     /// `id`'s signed transactions, once sent.
@@ -1472,6 +1403,99 @@ fn release(db: &Connection, id: B256) -> rusqlite::Result<()> {
         [&id[..]],
     )?;
     db.execute("DELETE FROM counted WHERE id = ?1", [&id[..]])?;
+    Ok(())
+}
+
+/// An identity's row key in `nodes`: platform and node, as stored.
+type Node = (Vec<u8>, Vec<u8>);
+
+/// Apply `new` less `old` to `node`'s debt and repay counts: its debt before and
+/// after.
+fn book_node(
+    db: &Connection,
+    (platform, id_node): &Node,
+    old: &Effect,
+    new: &Effect,
+) -> rusqlite::Result<(U256, U256)> {
+    let node = params![platform, id_node];
+    db.execute(
+        "INSERT OR IGNORE INTO nodes (platform, id_node, debt) \
+         VALUES (?1, ?2, zeroblob(32))",
+        node,
+    )?;
+    let sql = "SELECT debt FROM nodes WHERE platform = ?1 AND id_node = ?2";
+    let was = db.query_row(sql, node, |r| u256(r, 0))?;
+    let debt = rebook(was, (old.raised, old.cleared), (new.raised, new.cleared));
+    db.execute(
+        "UPDATE nodes SET debt = ?3, repays = repays + ?4, \
+         failed_repays = failed_repays + ?5 WHERE platform = ?1 AND id_node = ?2",
+        params![
+            platform,
+            id_node,
+            word(debt),
+            new.repays - old.repays,
+            new.failed_repays - old.failed_repays
+        ],
+    )?;
+    Ok((was, debt))
+}
+
+/// Apply `new` less `old` to the ledger's spent and repaid, and an identity's debt
+/// moving from `was` to `now` to its total.
+fn book_ledger(
+    db: &Connection,
+    old: &Effect,
+    new: &Effect,
+    (was, now): (U256, U256),
+) -> Result<(), Error> {
+    let ((spent, repaid), total) = (ledger(db)?, debt(db)?);
+    let none = U256::ZERO;
+    db.execute(
+        "UPDATE ledger SET spent = ?1, repaid = ?2, debt = ?3",
+        [
+            word(rebook(spent, (old.spent, none), (new.spent, none))),
+            word(rebook(repaid, (old.repaid, none), (new.repaid, none))),
+            word(total.saturating_add(now).saturating_sub(was)),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Hold `client`'s IP until `loss_hold` past `id`'s first unpaid charge.
+fn hold(
+    db: &Connection,
+    id: B256,
+    client: &str,
+    loss_hold: Duration,
+) -> rusqlite::Result<()> {
+    let until: u64 = db.query_row(
+        "UPDATE identities SET held_until = coalesce(held_until, unixepoch() + ?2) \
+         WHERE id = ?1 RETURNING held_until",
+        params![&id[..], loss_hold.as_secs()],
+        first,
+    )?;
+    db.execute(
+        "INSERT INTO ip_holds (client_key, until) VALUES (?1, ?2) \
+         ON CONFLICT (client_key) DO UPDATE SET until = max(until, excluded.until)",
+        params![client, until],
+    )?;
+    Ok(())
+}
+
+/// Store `charge` in `id`'s [`CHARGE`] columns, all NULL for none.
+fn store(db: &Connection, id: B256, charge: Option<Charge>) -> Result<(), Error> {
+    let amount = |f: fn(&Charge) -> U256| charge.as_ref().map(|c| word(f(c)));
+    db.execute(
+        &format!("UPDATE identities SET ({CHARGE}) = (?2, ?3, ?4, ?5, ?6) WHERE id = ?1"),
+        params![
+            &id[..],
+            amount(|c| c.spent),
+            amount(|c| c.refunded),
+            amount(|c| c.loss),
+            charge.map(|c| c.unpaid),
+            charge.map(|c| c.unattributed)
+        ],
+    )?;
     Ok(())
 }
 
@@ -1703,6 +1727,28 @@ fn cover(row: &Row, i: usize) -> rusqlite::Result<(U256, Cover)> {
         net,
         (net.saturating_sub(owed).saturating_sub(surcharge), l1),
     ))
+}
+
+/// The columns [`booked`] reads: a row's charge, all NULL until it is booked.
+const CHARGE: &str = "spent, refunded, loss, unpaid, unattributed";
+
+/// The charge booked in the [`CHARGE`] columns from `i`.
+fn booked(row: &Row, i: usize) -> rusqlite::Result<Option<Charge>> {
+    let Some(unpaid) = row.get::<_, Option<bool>>(i + 3)? else {
+        return Ok(None);
+    };
+    Ok(Some(Charge {
+        spent: u256(row, i)?,
+        refunded: u256(row, i + 1)?,
+        loss: u256(row, i + 2)?,
+        unpaid,
+        unattributed: row.get(i + 4)?,
+    }))
+}
+
+/// `value` as a stored 32-byte word.
+fn word(value: U256) -> [u8; 32] {
+    value.to_be_bytes()
 }
 
 fn refused(refusal: Refusal) -> Error {
