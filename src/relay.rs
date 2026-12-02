@@ -753,11 +753,11 @@ impl<P: Provider> Relayer<P> {
     }
 
     /// What `receipt` of `id`'s send `send`, or of a cancel, cost the relayer: its gas
-    /// and L1 fee, plus its value when its refund was skipped; and `R - value` refunded
-    /// when the key's balance over its block rose by at least `R - value - cost`.
-    /// `None` while the balances are unread, until `receipt_lag_blocks` past its block,
-    /// then its gas and L1 fee, the relayer's own. A reverted batch and a skipped refund
-    /// are unpaid; a cancel and a refund are not.
+    /// and L1 fee, plus its value when a batch that ran skipped its refund; and
+    /// `R - value` refunded when the key's balance over its block rose by at least
+    /// `R - value - cost`, whoever's copy of the batch paid it. `None` while the
+    /// balances are unread, until `receipt_lag_blocks` past its block, then its gas and
+    /// L1 fee, the relayer's own. A send not refunded is unpaid; a cancel is not.
     async fn loss(
         &self,
         cancel: bool,
@@ -768,12 +768,15 @@ impl<P: Provider> Relayer<P> {
     ) -> Result<Option<Charge>, Error> {
         let gas = U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price);
         let cost = gas + l1_fee(receipt).map_err(unreadable)?;
-        if cancel || !receipt.status() {
-            return Ok(Some(Charge::owed(cost, U256::ZERO, !cancel)));
+        if cancel {
+            return Ok(Some(Charge::owed(cost, U256::ZERO, false)));
         }
-        let value = TxEnvelope::decode_2718(&mut &send[..])
-            .map_err(unreadable)?
-            .value();
+        let value = match receipt.status() {
+            true => TxEnvelope::decode_2718(&mut &send[..])
+                .map_err(unreadable)?
+                .value(),
+            false => U256::ZERO, // a revert returns it
+        };
         let block = receipt.block_number.unwrap_or_default();
         Ok(match self.balances(receipt).await {
             Ok((parent, at)) if at + cost >= parent + net => {

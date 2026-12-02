@@ -38,8 +38,9 @@ failed one an hour after it failed.
 - Each charge is booked, in the transaction that stores it, in a one-row
   ledger and in the identity's debt. The ledger's `spent` adds the send's gas
   and L1 fee, plus its value when its refund was skipped; its `repaid` adds
-  `R - value` when the refund landed, so it counts the surplus of every landed
-  batch. A loss, what was spent beyond what was repaid, adds to the identity's
+  `R - value` when the key's balance over the send's block shows the refund
+  landed, so it counts the surplus of every landed batch. A send that reverted
+  because a copy of its batch landed first in that block is refunded too. A loss, what was spent beyond what was repaid, adds to the identity's
   debt; a landed refund clears the debt it was admitted to repay. A charge the
   relayer cannot attribute, its balances unread `receipt_lag_blocks` after its
   receipt or its receipt unparsed, adds to `spent` alone: the relayer's loss,
@@ -50,7 +51,7 @@ failed one an hour after it failed.
   `repay_gas_limit` (`/v1/config`'s `repayGasLimit`), or, with no wallet
   yet, an onboarding. Its refund must cover its gas, the debt and the
   surcharge. A repay that runs without repaying, reverted or its refund
-  skipped, ends the identity's sponsorship: `RepayFailed`. A cancel, a
+  skipped with no refund in its block, ends the identity's sponsorship: `RepayFailed`. A cancel, a
   charge the relayer cannot attribute, or a failure before broadcast, does
   not.
 - While the ledger's `spent` is above its `repaid`, quotes and checks add a
