@@ -675,7 +675,12 @@ impl Server {
     /// `request` relayed from `ip` and its send broadcast; then a stranger's copy of
     /// the same signed batch, outbidding the send, mined in the same block. The copy
     /// lands and pays the relayer its refund; the relayer's send reverts. Its status.
-    async fn copied_ahead(&self, o: &Onboarding, request: &Request, ip: Option<&str>) -> Value {
+    async fn copied_ahead(
+        &self,
+        o: &Onboarding,
+        request: &Request,
+        ip: Option<&str>,
+    ) -> Value {
         let (code, accepted) = self.relay_from(request, ip).await;
         assert_eq!(code, 202, "{accepted}");
         o.owner.anvil_set_auto_mine(false).await.unwrap();
@@ -690,16 +695,27 @@ impl Server {
         let block = o.owner.get_block_number().await.unwrap();
         o.owner.evm_mine(None).await.unwrap();
         o.owner.anvil_set_auto_mine(true).await.unwrap();
-        let landed = o.owner.get_transaction_receipt(copy).await.unwrap().unwrap();
+        let landed = o
+            .owner
+            .get_transaction_receipt(copy)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(landed.status(), "the copy reverted");
         assert_eq!(landed.block_number, Some(block + 1));
         let done = self.settle(o, &accepted["id"], "included").await;
         assert_eq!(done["reverted"], true, "{done}");
         // Over that block the relayer's balance rose by R - value less its send's cost.
         let balance = |n: u64| o.owner.get_balance(o.relayer_address).block_id(n.into());
-        let (parent, at) = (balance(block).await.unwrap(), balance(block + 1).await.unwrap());
+        let (parent, at) = (
+            balance(block).await.unwrap(),
+            balance(block + 1).await.unwrap(),
+        );
         let net = o.refund() - o.value;
-        assert!(at + cost(o, &done).await >= parent + net, "not repaid in its block");
+        assert!(
+            at + cost(o, &done).await >= parent + net,
+            "not repaid in its block"
+        );
         done
     }
 }
@@ -711,7 +727,11 @@ impl Server {
 async fn a_repay_a_stranger_lands_first_does_not_end_sponsorship() {
     let (o, path) = (Onboarding::new(true).await, db("copied-repay"));
     let s = Server::start(&o, o.config(), &path, Duration::from_secs(3600)).await;
-    owe(&path, (o.create.platform_id, o.create.id_node), U256::from(LINK_FEE));
+    owe(
+        &path,
+        (o.create.platform_id, o.create.id_node),
+        U256::from(LINK_FEE),
+    );
     let request = o.request_for(&o.onboarding()).await;
     s.copied_ahead(&o, &request, None).await;
     s.past_lag(&o).await;
