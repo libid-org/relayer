@@ -593,6 +593,9 @@ async fn a_failed_repay_rebooked_as_refunded_is_sponsored_again() {
     let probe = o.request_for(&o.onboarding()).await;
     let (code, refused) = s.relay(&probe).await;
     assert_eq!((code, name(&refused)), (403, "RepayFailed"), "{refused}");
+    let owing = stats(&path).unwrap().debt;
+    assert!(owing > U256::ZERO);
+    assert_eq!(owing, debts(&path), "the total drifted from the debts");
     assert!(o.owner.anvil_revert(snapshot).await.unwrap());
     o.owner.anvil_set_auto_mine(false).await.unwrap();
     let done = s.settle(&o, &accepted["id"], "included").await;

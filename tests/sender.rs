@@ -598,6 +598,11 @@ async fn a_send_priced_out_is_cancelled_when_its_window_ends() {
         owed + cost,
         "not the cancel's"
     );
+    let ledger = rusqlite::Connection::open(&path).unwrap();
+    let failed: u64 = ledger
+        .query_row("SELECT failed_repays FROM nodes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(failed, 0, "a cancelled repay counted as failed");
     let retry = o.onboard(&r, o.longest() - 1).await;
     let busy = matches!(retry, Err(Refusal::IdentityBusy { id: busy }) if busy == id);
     assert!(busy, "{retry:?}");
