@@ -2,7 +2,7 @@
 /// identity, its handle's escrow claimed into a wallet that starts with no ETH,
 /// the relayer repaid from it, in ETH or by swapping a token through a mock of
 /// Uniswap's router; then a second key's sign-in, repaid from the wallet, and an
-/// agent's below-quorum tip.
+/// agent's below-quorum tips, one sent directly and one relayed and repaid.
 /// Skips without the stack; fails under CI.
 
 import { execFileSync } from 'node:child_process'
@@ -36,8 +36,10 @@ import {
   erc20Abi,
   type Hex,
   http,
+  isAddressEqual,
   parseAbiParameters,
   parseEther,
+  parseGwei,
   zeroHash,
 } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
@@ -51,6 +53,7 @@ import {
   onboard,
   onboardingTransactionData,
   relayerConfig,
+  relaySession,
   signIn,
   signInTransactionData,
   waitFor,
@@ -123,6 +126,21 @@ async function stack() {
   const escrow = { address: addresses.escrow, abi: handleEscrowAbi } as const
   const native = await client.readContract({ ...escrow, functionName: 'NATIVE' })
   return { ...addresses, client, sender, mined, config, escrow, native }
+}
+
+/// `f`, again while the identity's last request holds it: its row is dropped
+/// `receipt_lag_blocks` blocks after its receipt, and anvil mines only on demand.
+async function whenFree<T>(f: () => Promise<T>): Promise<T> {
+  const anvil = createTestClient({ mode: 'anvil', transport: http(ANVIL) })
+  for (let tries = 1; ; tries++) {
+    try {
+      return await f()
+    } catch (e) {
+      if ((e as Error).name !== 'IdentityBusy' || tries === 60) throw e
+      await anvil.mine({ blocks: 1 })
+      await new Promise((r) => setTimeout(r, 300))
+    }
+  }
 }
 
 /// A fresh identity, which the stack's stub, X's verifier 1, reports, its wallet
@@ -213,7 +231,7 @@ test('an onboarding claims the escrowed ETH and repays the relayer from it', asy
 
   const { done, landed } = await onboarded(s, o)
   expect(done.swapped).toEqual([])
-  const refund = done.linkFee + done.gasRefund
+  const refund = done.linkFee + done.gasRefund + done.surcharge + done.debt
   expect(landed.received).toEqual([{ token: s.native, amount: amount - refund }])
 }, 120_000)
 
@@ -257,7 +275,7 @@ test('an onboarding swaps an approved token for the refund', async (ctx) => {
   // The swap sells exactly the allowance for at least the refund; the surplus
   // ETH stays in the wallet.
   const [swap] = done.swapped
-  const refund = done.linkFee + done.gasRefund
+  const refund = done.linkFee + done.gasRefund + done.surcharge + done.debt
   expect(swap.ethOutMin).toBe(refund)
   const allowance = [o.wallet, router] as const
   expect(
@@ -271,7 +289,7 @@ test('an onboarding swaps an approved token for the refund', async (ctx) => {
   })
 }, 120_000)
 
-test('an onboarding adds a limited session; a second key signs in alone', async (ctx) => {
+test('an onboarding adds a limited session, which relays a tip; a second key signs in alone', async (ctx) => {
   const s = await stack()
   if (!s) {
     if (process.env.CI) throw new Error(`no stack under CI at ${API}`)
@@ -286,7 +304,14 @@ test('an onboarding adds a limited session; a second key signs in alone', async 
   // An agent's key beside the genesis key, active from the next second.
   const k3 = privateKeyToAccount(generatePrivateKey())
   const now = Number((await s.client.getBlock()).timestamp)
-  const agent = agentPolicy({ escrow: s.escrow.address, now })
+  // Caps over what anvil's fees quote; compose sets no L1 fee.
+  const agent = agentPolicy({
+    escrow: s.escrow.address,
+    now,
+    relayer: s.config,
+    maxFeePerGas: parseGwei('10'),
+    l1Fee: 0n,
+  })
   await onboarded(s, o, { session: { key: k3.address, policy: agent.policy } })
   const read = { address: o.wallet, abi: webWalletAbi, functionName: 'sessionOf' } as const
   const extra = await s.client.readContract({ ...read, args: [k3.address] })
@@ -309,20 +334,7 @@ test('an onboarding adds a limited session; a second key signs in alone', async 
     signer: { key: k2.address, sign: (hash: Hex) => k2.sign({ hash }) },
     policy: admin,
   }
-  // The onboarding's row holds the identity until `receipt_lag_blocks` blocks
-  // after it; anvil mines only on demand.
-  const anvil = createTestClient({ mode: 'anvil', transport: http(ANVIL) })
-  const done = await (async () => {
-    for (let tries = 1; ; tries++) {
-      try {
-        return await signIn(signingIn)
-      } catch (e) {
-        if ((e as Error).name !== 'IdentityBusy' || tries === 60) throw e
-        await anvil.mine({ blocks: 1 })
-        await new Promise((r) => setTimeout(r, 300))
-      }
-    }
-  })()
+  const done = await whenFree(() => signIn(signingIn))
   const landed = await waitFor(API, done.id, {
     timeoutMs: 60_000,
     client: s.client,
@@ -334,7 +346,7 @@ test('an onboarding adds a limited session; a second key signs in alone', async 
   const block = await s.client.getBlock({ blockNumber: BigInt(landed.blockNumber) })
   expect(session.activeAt).toBe(Number(block.timestamp) - 1)
   const after = await s.client.getBalance({ address: o.wallet })
-  expect(before - after).toBe(done.loginFee + done.gasRefund)
+  expect(before - after).toBe(done.loginFee + done.gasRefund + done.surcharge + done.debt)
 
   // Below quorum the agent alone tips another handle from the wallet, sent directly.
   const [tip, tipped] = [parseEther('0.001'), generatePrivateKey()]
@@ -387,4 +399,48 @@ test('an onboarding adds a limited session; a second key signs in alone', async 
     args: [k3.address, NATIVE_TOKEN],
   })
   expect(spent.spent).toBe(tip)
-}, 120_000)
+
+  // The agent's next tip goes through the relayer, repaid by the refund leaf.
+  const relayedTo = generatePrivateKey()
+  const next = calls.handleEscrow.deposit(
+    s.escrow.address,
+    tip,
+    o.platform,
+    relayedTo,
+    s.native,
+    tip,
+  )
+  const held = await s.client.getBalance({ address: o.wallet })
+  const sent = await whenFree(() =>
+    relaySession({
+      relayerUrl: API,
+      client: s.client,
+      wallet: o.wallet,
+      signer: { key: k3.address, sign: (hash: Hex) => k3.sign({ hash }) },
+      session: agent,
+      executions: [{ target: next.to, value: tip, callData: next.data }],
+    }),
+  )
+  expect(sent.repay).toBe(false)
+  await waitFor(API, sent.id, { timeoutMs: 60_000 })
+  const refunds = sent.executions.slice(1)
+  for (const r of refunds) {
+    expect(isAddressEqual(r.target, s.config.relayer) && r.callData === '0x').toBe(true)
+  }
+  const refund = refunds.reduce((sum, r) => sum + r.value, 0n)
+  expect(refund).toBe(sent.quote.minRefund + sent.quote.surcharge + sent.quote.debt)
+  expect(
+    await s.client.readContract({
+      ...s.escrow,
+      functionName: 'escrowed',
+      args: [relayedTo, s.native],
+    }),
+  ).toBe(tip)
+  expect(held - (await s.client.getBalance({ address: o.wallet }))).toBe(tip + refund)
+  const charged = await s.client.readContract({
+    ...wallet,
+    functionName: 'allowanceOf',
+    args: [k3.address, NATIVE_TOKEN],
+  })
+  expect(charged.spent).toBe(tip + tip + refund)
+}, 240_000)

@@ -6,8 +6,10 @@ The client lives in the libID monorepo, `ts/packages/relayer-client`;
 pins, and its usage is documented there.
 
 The tests onboard a wallet repaid from escrowed ETH, one repaid from a token
-swapped through a mock router (`test/mocks/SwapMocks.sol`), and one with a
-second, limited session whose key then signs in alone and tips a handle.
+swapped through a mock router (`test/mocks/SwapMocks.sol`), and one with an
+agent's limited session (`agentPolicy`). A second key then signs in alone, and
+the agent tips a handle below quorum twice: sent directly, then through
+`relaySession`, repaid by the policy's refund leaf.
 
 ```sh
 scripts/vendor-contracts-ts.sh      # @libid/contracts at the Cargo.toml pin

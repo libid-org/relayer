@@ -254,8 +254,9 @@ identity registry's and the escrow's addresses.
 `@libid/relayer-client`, in the libID monorepo (`ts/packages/relayer-client`),
 onboards a wallet through the API: link, bind, escrow claim, a token swap
 when the claimed ETH falls short, and refund, in one relayed transaction. It
-also signs a new key in to a wallet. [`ts/`](ts/README.md) holds its e2e tests
-against this repo's compose stack.
+also signs a new key in to a wallet, and relays a limited session's batches,
+repaid by its refund leaf. [`ts/`](ts/README.md) holds its e2e tests against
+this repo's compose stack.
 
 ## Operate
 
