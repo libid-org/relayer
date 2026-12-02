@@ -44,10 +44,11 @@ failed one an hour after it failed.
   reorg replaces is subtracted first.
 - An identity with a debt is `DebtOwed` (`args.debt`) for any batch but a
   repay batch: a session batch of refund calls only, at most
-  `repay_gas_limit`, or, with no wallet yet, an onboarding. Its refund must
-  cover its gas, the debt and the surcharge. A repay that runs without
-  repaying, reverted, its refund skipped or its receipt unparsed, ends the
-  identity's sponsorship: `RepayFailed`. A cancel, or a failure before
+  `repay_gas_limit` (`/v1/config`'s `repayGasLimit`), or, with no wallet
+  yet, an onboarding. Its refund must cover its gas, the debt and the
+  surcharge. A repay that runs without repaying, reverted, its refund
+  skipped or its receipt unparsed, ends the identity's sponsorship:
+  `RepayFailed`. A cancel, or a failure before
   broadcast, does not.
 - While the ledger's `spent` is above its `repaid`, quotes and checks add a
   surcharge of `fee_percent` of the price.
@@ -122,7 +123,7 @@ On `[http] port`:
 
 | Route                  | Body                     | Answer |
 | ---------------------- | ------------------------ | ------ |
-| `GET /v1/config`       |                          | `200` chain id, relayer (the refund address), factory, registry, supported releases, limits, `feePercent` |
+| `GET /v1/config`       |                          | `200` chain id, relayer (the refund address), factory, registry, supported releases, limits (`maxGasLimit`, `sessionGasLimit`, `repayGasLimit`, …), `feePercent` |
 | `POST /v1/quote`       | `{wallet, create?, data}` | `200 {relayer, callGas, gasLimit, maxFeePerGas, l1FeeBound, minRefund, surcharge, debt, validUntil}` |
 | `POST /v1/relay`       | `{wallet, create?, data, gasLimit}` | `202 {id, status}` |
 | `GET /v1/relay/{id}`   |                          | `200 {status, txHashes, blockNumber?, reverted?, error?}` |
@@ -138,7 +139,8 @@ had a session, as a new wallet's onboarding does. With
 `sponsor_onboarding = false`, the default on chain 1, one that creates its
 wallet is `OnboardingUnsponsored`. It also pays for a session batch: one of an
 existing factory wallet whose every signature is by a session live at the
-batch's `at`, at most `session_gas_limit`, its refund calls `(relayer, R, "")`
+batch's `at`, at most `session_gas_limit` (`/v1/config`'s
+`sessionGasLimit`), its refund calls `(relayer, R, "")`
 anywhere in it and summed. Anything else is `SignInMissing`, quoted or
 relayed. A below-quorum draft's dummy signature stops its run before the
 session rules' check, so a quote adds that check's gas, measured per batch and
@@ -161,9 +163,10 @@ A login in the wallet's
 own batch names the wallet as its submitter. A login at the head of the
 batch can sign that batch: a new device's key alone, or two platforms'
 logins at 2 of 3. A login after any other call signs only from the next
-second. Below quorum a call
-of the wallet is an admin operation, so a below-quorum batch is never paid
-for. `removeSessionsByLogin` does not count: it adds a session only when its
+second. Below quorum a call of the wallet itself is an admin operation,
+which the wallet refuses, so a new device signs in with its login at the
+head of its batch. A below-quorum session batch is sponsored.
+`removeSessionsByLogin` does not count: it adds a session only when its
 payload carries a key.
 
 `create` is `{platformId, idNode, salt}` when the batch creates the wallet.
