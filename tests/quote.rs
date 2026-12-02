@@ -796,7 +796,7 @@ async fn floors_are_at_most_the_run_and_the_run_past_8_calls() {
 
 /// A session batch over `session_gas_limit`, and a repay batch quoted over
 /// `repay_gas_limit`, are `GasLimitTooHigh`; one of an identity
-/// that owes a debt is `DebtOwed`, and its quote shows
+/// that owes a debt is `DebtOwed`, quoted or relayed, and a repay batch's quote shows
 /// the debt. A repay batch, refund calls alone, whose refund covers its gas and the
 /// debt, clears it; then the identity's session batches are sponsored until its window
 /// of their gas is full.
@@ -843,12 +843,17 @@ async fn a_debt_is_repaid_before_session_batches_fill_their_window() {
         .unwrap();
     let debt = U256::from(CLAIMED / 1000);
     owe(&path, (o.create.platform_id, o.create.id_node), debt);
-    let draft = Draft {
+    let draft = async |b: &Batch<'_>| Draft {
         wallet: o.wallet,
         create: None,
-        data: o.authorize(&session(), None).await,
+        data: o.authorize(b, None).await,
     };
-    let quoted = rel.quote(&draft).await.unwrap();
+    let owed = rel.quote(&draft(&session()).await).await;
+    assert!(
+        matches!(owed, Err(Refusal::DebtOwed { debt: d }) if d == debt),
+        "{owed:?}"
+    );
+    let quoted = rel.quote(&draft(&repay).await).await.unwrap();
     assert_eq!((quoted.debt, quoted.surcharge), (debt, U256::ZERO));
     let relay = async |b: &Batch<'_>, q: &Quote| {
         let data = o.authorize(b, Some(&q.call_gas)).await;

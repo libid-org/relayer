@@ -98,7 +98,7 @@ pub struct Quote {
 
 impl Draft {
     /// Quote this draft against `config` on the chain `provider` reads, and its
-    /// identity's `terms`.
+    /// identity's `terms`, which may refuse it as they refuse its relay.
     pub async fn quote_with<P: Provider>(
         &self,
         provider: &P,
@@ -168,6 +168,7 @@ impl Draft {
         let l1_fee_bound = l1.await?;
         let min_refund = gas::cost(gas_limit, max_fee_per_gas, l1_fee_bound);
         let terms = terms(identity).map_err(Refusal::Node)?;
+        terms.admit(kind)?;
         Ok(Quote {
             call_gas,
             gas_limit,

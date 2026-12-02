@@ -46,8 +46,8 @@ failed one an hour after it failed.
   receipt or its receipt unparsed, adds to `spent` alone: the relayer's loss,
   which the surcharge spreads. A charge a reorg replaces is subtracted first,
   from the debt, the ledger, and whether the identity repaid or failed a repay.
-- An identity with a debt is `DebtOwed` (`args.debt`) for any batch but a
-  repay batch: a session batch of refund calls only, at most
+- Quoted or relayed, an identity with a debt is `DebtOwed` (`args.debt`) for
+  any batch but a repay batch: a session batch of refund calls only, at most
   `repay_gas_limit` (`/v1/config`'s `repayGasLimit`), or, with no wallet
   yet, an onboarding. Its refund must cover its gas, the debt and the
   surcharge. A repay that runs without repaying, reverted or its refund

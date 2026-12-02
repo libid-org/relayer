@@ -557,7 +557,7 @@ async fn a_loss_is_owed_until_an_onboarding_repays_it() {
 }
 
 /// A repay that does not repay, here an onboarding of an identity with a debt that
-/// reverts, ends the identity's sponsorship.
+/// reverts, ends the identity's sponsorship, quoted or relayed.
 #[tokio::test]
 async fn a_failed_repay_ends_the_identitys_sponsorship() {
     let (o, path) = (Onboarding::new(true).await, db("repay-failed"));
@@ -567,7 +567,10 @@ async fn a_failed_repay_ends_the_identitys_sponsorship() {
         s.past_lag(&o).await;
         o.set_code(o.wallet, "").await;
     }
-    let (code, refused) = s.relay(&o.request_for(&o.onboarding()).await).await;
+    let request = o.request_for(&o.onboarding()).await;
+    let (code, refused) = s.call("/v1/quote", Some(wire(&request))).await;
+    assert_eq!((code, name(&refused)), (403, "RepayFailed"), "{refused}");
+    let (code, refused) = s.relay(&request).await;
     assert_eq!((code, name(&refused)), (403, "RepayFailed"), "{refused}");
 }
 
