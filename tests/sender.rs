@@ -710,7 +710,7 @@ async fn a_foreign_transaction_at_a_stored_nonce_pauses_sending() {
 /// no longer covers fails a send for `value + limit × floor + k × U`; one it covers
 /// sends. A balance below a send's worst cost fails it unpaused, and one of exactly
 /// `gasLimit × maxFeePerGas + k × U + value` sends, within the refund's L1 part, and
-/// is the charge when its receipt does not parse.
+/// is the relayer's charge when its receipt does not parse.
 #[tokio::test]
 async fn a_balance_of_the_worst_cost_sends_on_an_op_stack_chain() {
     let o = Onboarding::new(true).await;
@@ -728,7 +728,8 @@ async fn a_balance_of_the_worst_cost_sends_on_an_op_stack_chain() {
     let k_u = U256::from(13 * gwei);
     let mode = std::sync::Arc::new(AtomicU8::new(0));
     let racing = Racing(o.relayer.clone(), mode.clone());
-    let r = Relayer::start(racing, config, &db("l1")).await;
+    let path = db("l1");
+    let r = Relayer::start(racing, config, &path).await;
     let (r, request) = (r.unwrap(), o.request_for(&o.onboarding()).await);
     let id = r.relay(&request).await.unwrap();
     oracle(short).await;
@@ -765,9 +766,10 @@ async fn a_balance_of_the_worst_cost_sends_on_an_op_stack_chain() {
     }
     r.tick().await.unwrap();
     let hashes = r.status(id).await.unwrap().tx_hashes;
+    let stats = relayer::stats::stats(&path).unwrap();
     assert_eq!(
-        r.debt().unwrap(),
-        worst - o.value,
+        (stats.spent, stats.debt),
+        (worst - o.value, U256::ZERO),
         "not the send's worst without its value"
     );
     o.assert_within_refund(&hashes, k_u * U256::from(2)).await;
@@ -1216,8 +1218,8 @@ async fn a_cancel_is_capped_at_the_max_cancel_fee() {
 
 /// A balance the node cannot serve at a receipt's block leaves its loss pending, no
 /// debt yet, and another batch of the identity not accepted: charged once read, a dust
-/// transfer in its block still refunded, or as its gas unrefunded
-/// `receipt_lag_blocks` later.
+/// transfer in its block still refunded, or `receipt_lag_blocks` later as its gas,
+/// the relayer's own.
 #[tokio::test]
 async fn a_loss_is_pending_until_its_balances_are_read() {
     for read in [true, false] {
@@ -1259,19 +1261,30 @@ async fn a_loss_is_pending_until_its_balances_are_read() {
         let receipt = o.receipt(report.tx_hashes[0]).await;
         let unrefunded =
             U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price);
-        assert_eq!(lost(), if read { U256::ZERO } else { unrefunded }, "{read}");
+        let stats = relayer::stats::stats(&path).unwrap();
+        let repaid = if read {
+            o.refund() - o.value
+        } else {
+            U256::ZERO
+        };
+        let booked = (lost(), stats.spent, stats.repaid);
+        assert_eq!(booked, (U256::ZERO, unrefunded, repaid), "{read}");
     }
 }
 
 /// A receipt the node fails to serve holds the queue uncharged. One that does not parse
 /// of a mined send holds it for `node_error_ticks` ticks, then its request fails as
 /// `Node`, charged at its send's worst cost without its value from the ledger alone,
-/// in its identity's debt. A retry of the landed batch is refused and keeps the charge.
+/// to the relayer's spent, not its identity's debt. A retry of the landed batch is
+/// refused and keeps the charge.
 #[tokio::test]
 async fn an_unparsed_receipt_fails_charged_at_its_worst_after_its_ticks() {
     let (o, path) = (Onboarding::new(true).await, db("garbled"));
     let (r, mode) = o.armable(&path).await;
-    let lost = |r: &Relayer<Racing>| r.debt().unwrap();
+    let charged = || {
+        let stats = relayer::stats::stats(&path).unwrap();
+        (stats.debt, stats.spent)
+    };
     let request = o.request_for(&o.onboarding()).await;
     let id = r.relay(&request).await.unwrap();
     r.tick().await.unwrap();
@@ -1296,13 +1309,18 @@ async fn an_unparsed_receipt_fails_charged_at_its_worst_after_its_ticks() {
     let t = o.tx(hash).await.inner;
     let worst = U256::from(t.gas_limit()) * U256::from(t.max_fee_per_gas());
     assert!(o.value > U256::ZERO);
-    assert_eq!(lost(&r), worst, "not charged at its worst less its value");
-    assert_eq!(relayer::stats::stats(&path).unwrap().debt, worst);
+    let relayers = (U256::ZERO, worst);
+    assert_eq!(
+        charged(),
+        relayers,
+        "not the relayer's, at its worst less its value"
+    );
+    assert_eq!(r.debt().unwrap(), U256::ZERO);
     assert!(
         r.relay(&request).await.is_err(),
         "a landed batch relayed again"
     );
-    assert_eq!(lost(&r), worst, "a failed retry is charged");
+    assert_eq!(charged(), relayers, "a failed retry is charged");
 }
 
 /// Strikes count in a row per request, apart for its run and its receipt, and from
@@ -1349,8 +1367,8 @@ async fn strikes_reset_and_count_apart() {
 
 /// A receipt that does not parse for a send not yet mined holds no charge: the send
 /// stays watched, struck past `node_error_ticks`, and is cancelled when its window ends.
-/// Once its cancel is mined it is charged, and a retry, whose batch never landed, is
-/// queued to repay it, the charge kept.
+/// Once its cancel is mined it is charged at its worst to the relayer, and a retry,
+/// whose batch never landed, is queued, the charge kept.
 #[tokio::test]
 async fn an_unparsed_receipt_of_an_unmined_send_is_watched_and_cancelled() {
     let (o, path) = (Onboarding::new(true).await, db("unmined-garbled"));
@@ -1381,17 +1399,22 @@ async fn an_unparsed_receipt_of_an_unmined_send_is_watched_and_cancelled() {
         matches!(status, Status::Failed(Refusal::Node(_))),
         "{status:?}"
     );
-    let lost = r.debt().unwrap();
+    let charged = || {
+        let stats = relayer::stats::stats(&path).unwrap();
+        (stats.debt, stats.spent)
+    };
     let ledger = rusqlite::Connection::open(&path).unwrap();
     let sql = "SELECT worst FROM identities WHERE id = ?1";
     let worst: Vec<u8> = ledger.query_row(sql, [&id[..]], |r| r.get(0)).unwrap();
-    assert_eq!(lost, U256::from_be_slice(&worst), "charged under its worst");
-    assert_eq!(r.relay(&request).await.unwrap(), id, "not queued to repay");
-    assert_eq!(r.debt().unwrap(), lost, "a retry dropped the charge");
+    let worst = U256::from_be_slice(&worst);
+    assert_eq!(charged(), (U256::ZERO, worst), "not the relayer's worst");
+    assert_eq!(r.relay(&request).await.unwrap(), id, "not queued");
+    assert_eq!(charged(), (U256::ZERO, worst), "a retry dropped the charge");
 }
 
 /// An included request whose receipt no longer parses while its loss is pending is
-/// struck, then charged at its worst without its value, and the ticks go on.
+/// struck, then charged to the relayer at its worst without its value, and the ticks
+/// go on.
 #[tokio::test]
 async fn an_unparsed_receipt_of_a_pending_loss_is_charged_after_its_ticks() {
     let (o, path) = (Onboarding::new(true).await, db("pending-garbled"));
@@ -1409,7 +1432,10 @@ async fn an_unparsed_receipt_of_a_pending_loss_is_charged_after_its_ticks() {
     let stats = relayer::stats::stats(&path).unwrap();
     let t = o.tx(report.tx_hashes[0]).await.inner;
     let worst = U256::from(t.gas_limit()) * U256::from(t.max_fee_per_gas());
-    assert_eq!((stats.pending, stats.debt), (0, worst));
+    assert_eq!(
+        (stats.pending, stats.debt, stats.spent),
+        (0, U256::ZERO, worst)
+    );
     assert!(included(&r.status(id).await.unwrap().status));
 }
 
@@ -1577,7 +1603,8 @@ async fn a_send_dropped_mid_broadcast_is_committed() {
 }
 
 /// A send landed unrefunded whose balances stay unread past `receipt_lag_blocks` is
-/// charged its cost, which is not unpaid: the wallet's next onboarding repays it.
+/// charged its cost to the relayer, not its identity: the wallet's next onboarding
+/// owes nothing.
 #[tokio::test]
 async fn unread_balances_charge_their_cost() {
     let (o, path) = (Onboarding::new(true).await, db("unread"));
@@ -1594,7 +1621,12 @@ async fn unread_balances_charge_their_cost() {
     mode.store(0, Ordering::Relaxed);
     let receipt = o.receipt(report.tx_hashes[0]).await;
     let cost = U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price);
-    assert_eq!(r.debt().unwrap(), cost, "not its cost");
+    let stats = relayer::stats::stats(&path).unwrap();
+    assert_eq!(
+        (stats.debt, stats.spent),
+        (U256::ZERO, cost),
+        "not the relayer's"
+    );
     o.set_code(o.wallet, "").await;
     let again = o.batch(o.repay(o.refund() + U256::ONE));
     let again = r.relay(&o.request_for(&again).await).await;

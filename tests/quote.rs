@@ -800,14 +800,7 @@ async fn a_debt_is_repaid_before_session_batches_fill_their_window() {
         .await
         .unwrap();
     let debt = U256::from(CLAIMED / 1000);
-    let ledger = rusqlite::Connection::open(&path).unwrap();
-    let (platform, id_node) = (o.create.platform_id, o.create.id_node);
-    ledger
-        .execute(
-            "INSERT INTO nodes (platform, id_node, debt) VALUES (?1, ?2, ?3)",
-            (&platform[..], &id_node[..], debt.to_be_bytes::<32>()),
-        )
-        .unwrap();
+    owe(&path, (o.create.platform_id, o.create.id_node), debt);
     let draft = Draft {
         wallet: o.wallet,
         create: None,

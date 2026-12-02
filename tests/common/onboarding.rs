@@ -501,6 +501,26 @@ impl Onboarding {
         }
     }
 
+    /// A batch of the existing wallet from a new device: its login at the head, its
+    /// proof set apart by `n`, adds a fresh key, which signs the batch; then a refund.
+    /// Priced at its quote.
+    async fn new_device(&self, n: u8) -> Request {
+        let k = PrivateKeySigner::random();
+        let refund = self.repay(self.value + U256::from(CLAIMED / 100));
+        let calls = vec![self.login(&key_of(&k), n), refund];
+        let b = Batch(calls, self.value, vec![&k], None);
+        let draft = relayer::quote::Draft {
+            wallet: self.wallet,
+            create: None,
+            data: self.authorize(&b, None).await,
+        };
+        let config = self.config();
+        let q = draft.quote_with(&self.relayer, &config, owing_nothing);
+        let q = q.await.unwrap();
+        let data = self.authorize(&b, Some(&q.call_gas)).await;
+        self.request_at(&data, q.gas_limit).await
+    }
+
     async fn start(&self, db: &Path) -> Result<Relayer<DynProvider>, String> {
         let started = Relayer::start(self.relayer.clone(), self.config(), db).await;
         started.map_err(|e| e.to_string())
@@ -638,6 +658,29 @@ fn db(name: &str) -> PathBuf {
     let dir = dir.join(format!("{name}-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("relayer.db")
+}
+
+/// The sum of the identities' debts in the ledger at `path`, which its total must be.
+fn debts(path: &Path) -> U256 {
+    let ledger = rusqlite::Connection::open(path).unwrap();
+    let mut debts = ledger.prepare("SELECT debt FROM nodes").unwrap();
+    let debts = debts.query_map([], |r| r.get::<_, Vec<u8>>(0)).unwrap();
+    debts.fold(U256::ZERO, |sum, d| sum + U256::from_be_slice(&d.unwrap()))
+}
+
+/// `identity` owes `debt` in the ledger at `path`, counted in its total.
+fn owe(path: &Path, (platform, id_node): (B256, B256), debt: U256) {
+    let ledger = rusqlite::Connection::open(path).unwrap();
+    let debt = debt.to_be_bytes::<32>();
+    ledger
+        .execute(
+            "INSERT INTO nodes (platform, id_node, debt) VALUES (?1, ?2, ?3) \
+             ON CONFLICT DO UPDATE SET debt = excluded.debt",
+            (&platform[..], &id_node[..], debt),
+        )
+        .unwrap();
+    let total = debts(path).to_be_bytes::<32>();
+    ledger.execute("UPDATE ledger SET debt = ?1", [total]).unwrap();
 }
 
 /// The terms of an identity that owes nothing, with no surcharge.

@@ -195,9 +195,9 @@ fn wei(body: &Value, field: &str) -> U256 {
 
 /// `request` as JSON; a quote ignores its `gasLimit`.
 fn wire(request: &Request) -> Value {
-    let c = request.create.unwrap();
-    let create =
-        json!({"platformId": c.platform_id, "idNode": c.id_node, "salt": c.salt});
+    let create = request.create.map(
+        |c| json!({"platformId": c.platform_id, "idNode": c.id_node, "salt": c.salt}),
+    );
     json!({"wallet": request.wallet, "create": create, "data": request.data,
            "gasLimit": request.gas_limit})
 }
@@ -541,9 +541,7 @@ async fn a_loss_is_owed_until_an_onboarding_repays_it() {
         (U256::ZERO, spent, o.refund() - o.value)
     );
     s.past_lag(&o).await;
-    ledger
-        .execute("UPDATE nodes SET debt = ?1", [first.to_be_bytes::<32>()])
-        .unwrap();
+    owe(&path, (o.create.platform_id, o.create.id_node), first);
     let login = o.login(&key_of(&PrivateKeySigner::random()), 2);
     let signing_in = o.request_for(&[login, o.repay(o.refund())]).await;
     let (code, owed) = s.relay(&signing_in).await;
@@ -564,6 +562,39 @@ async fn a_failed_repay_ends_the_identitys_sponsorship() {
     }
     let (code, refused) = s.relay(&o.request_for(&o.onboarding()).await).await;
     assert_eq!((code, name(&refused)), (403, "RepayFailed"), "{refused}");
+}
+
+/// A failed repay that a reorg re-books as refunded clears `RepayFailed`, and the
+/// ledger's total debt follows its identity's.
+#[tokio::test]
+async fn a_failed_repay_rebooked_as_refunded_is_sponsored_again() {
+    let (o, path) = (Onboarding::new(true).await, db("repay-rebooked"));
+    let s = Server::start(&o, o.config(), &path, Duration::from_secs(3600)).await;
+    s.unrefunded(&o, "60006000fd").await;
+    s.past_lag(&o).await;
+    o.set_code(o.wallet, "").await;
+    let snapshot = o.owner.anvil_snapshot().await.unwrap();
+    let repay = o.request_for(&o.onboarding()).await;
+    let (code, accepted) = s.relay(&repay).await;
+    assert_eq!(code, 202, "{accepted}");
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    s.service.tick().await;
+    o.set_code(o.wallet, "60006000fd").await;
+    let done = s.settle(&o, &accepted["id"], "included").await;
+    assert_eq!(done["reverted"], true, "{done}");
+    o.set_code(o.wallet, "").await;
+    let probe = o.request_for(&o.onboarding()).await;
+    let (code, refused) = s.relay(&probe).await;
+    assert_eq!((code, name(&refused)), (403, "RepayFailed"), "{refused}");
+    assert!(o.owner.anvil_revert(snapshot).await.unwrap());
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let done = s.settle(&o, &accepted["id"], "included").await;
+    assert_eq!(done["reverted"], false, "{done}");
+    let stats = stats(&path).unwrap();
+    assert_eq!((stats.debt, debts(&path)), (U256::ZERO, U256::ZERO));
+    s.past_lag(&o).await;
+    let (code, served) = s.relay(&o.new_device(2).await).await;
+    assert_eq!(code, 202, "{served}");
 }
 
 /// With per-IP limits on, a relay names its client in `X-Forwarded-For` or is
@@ -606,9 +637,9 @@ async fn per_ip_limits_hold_a_client_whose_batch_did_not_repay() {
     ledger.execute("DELETE FROM windows", []).unwrap();
     assert_eq!(s.relay_from(&request, b).await.0, 202, "held from B");
     // Had identity 2 repaid a batch, A would serve it: B's request dropped, its node
-    // marked repaid.
+    // counting a repay.
     ledger.execute("DELETE FROM identities", []).unwrap();
-    ledger.execute("UPDATE nodes SET repaid = 1", []).unwrap();
+    ledger.execute("UPDATE nodes SET repays = 1", []).unwrap();
     let (code, served) = s.relay_from(&request, a).await;
     assert_eq!(code, 202, "{served}");
 }

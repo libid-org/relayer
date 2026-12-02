@@ -40,16 +40,19 @@ failed one an hour after it failed.
   and L1 fee, plus its value when its refund was skipped; its `repaid` adds
   `R - value` when the refund landed, so it counts the surplus of every landed
   batch. A loss, what was spent beyond what was repaid, adds to the identity's
-  debt; a landed refund clears the debt it was admitted to repay. A charge a
-  reorg replaces is subtracted first.
+  debt; a landed refund clears the debt it was admitted to repay. A charge the
+  relayer cannot attribute, its balances unread `receipt_lag_blocks` after its
+  receipt or its receipt unparsed, adds to `spent` alone: the relayer's loss,
+  which the surcharge spreads. A charge a reorg replaces is subtracted first,
+  from the debt, the ledger, and whether the identity repaid or failed a repay.
 - An identity with a debt is `DebtOwed` (`args.debt`) for any batch but a
   repay batch: a session batch of refund calls only, at most
   `repay_gas_limit` (`/v1/config`'s `repayGasLimit`), or, with no wallet
   yet, an onboarding. Its refund must cover its gas, the debt and the
-  surcharge. A repay that runs without repaying, reverted, its refund
-  skipped or its receipt unparsed, ends the identity's sponsorship:
-  `RepayFailed`. A cancel, or a failure before
-  broadcast, does not.
+  surcharge. A repay that runs without repaying, reverted or its refund
+  skipped, ends the identity's sponsorship: `RepayFailed`. A cancel, a
+  charge the relayer cannot attribute, or a failure before broadcast, does
+  not.
 - While the ledger's `spent` is above its `repaid`, quotes and checks add a
   surcharge of `fee_percent` of the price.
 - Under `min_balance` sending pauses until the key is funded.
@@ -205,10 +208,10 @@ committed: it is watched, sent again and cancelled at its window's end like
 any other.
 
 A receipt that does not parse for `node_error_ticks` ticks, once
-its nonce is mined, is charged at its send's worst cost without its value, which
-a landed send to a vouched wallet cannot lose, and its request fails
-as `Node`, holding its identity for `loss_hold`; until then the send is
-watched, sent again and cancelled as usual.
+its nonce is mined, is charged to the relayer at its send's worst cost without
+its value, which a landed send to a vouched wallet cannot lose, and its request
+fails as `Node`; until then the send is watched, sent again and cancelled as
+usual.
 
 A batch's deadline must cover the inclusion window and be at most `max`:
 the latest block's time plus `inclusion_window`, `quote_validity`,
