@@ -158,7 +158,7 @@ impl Charge {
     }
 
     /// A charge the relayer bears, a cancel's: the ledger's spent alone.
-    fn own(spent: U256) -> Self {
+    fn borne(spent: U256) -> Self {
         Self {
             spent,
             ..Self::default()
@@ -170,7 +170,7 @@ impl Charge {
     fn unattributed(spent: U256) -> Self {
         Self {
             unattributed: true,
-            ..Self::own(spent)
+            ..Self::borne(spent)
         }
     }
 
@@ -494,6 +494,7 @@ impl<P: Provider> Relayer<P> {
         deadline: u64,
         client: Option<ClientKey>,
     ) -> Result<(B256, String), Refusal> {
+        let tx = serde_json::to_string(&checked.tx).map_err(node)?;
         let mut db = self.db();
         let db = db.transaction().map_err(node)?;
         if let Some(stored) = admit(&db, id, checked.identity)? {
@@ -523,7 +524,8 @@ impl<P: Provider> Relayer<P> {
         if let (Some(key), Some(limits)) = (&client, &self.config.per_ip) {
             count(&db, id, (key, IP_GAS), limits, gas, now)?;
         }
-        insert(&db, id, wallet, checked, deadline, client).map_err(node)?;
+        let row = (id, wallet, tx, deadline, client);
+        insert_queued(&db, row, checked).map_err(node)?;
         db.commit().map_err(node)?;
         Ok((id, "queued".into()))
     }
@@ -765,7 +767,7 @@ impl<P: Provider> Relayer<P> {
         let gas = U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price);
         let cost = gas + l1_fee(receipt).map_err(unreadable)?;
         if cancel {
-            return Ok(Some(Charge::own(cost)));
+            return Ok(Some(Charge::borne(cost)));
         }
         let value = match receipt.status() {
             true => TxEnvelope::decode_2718(&mut &send[..])
@@ -1258,9 +1260,9 @@ impl<P: Provider> Relayer<P> {
         let debt = book_node(db, &node, &old, &new)?;
         book_ledger(db, &old, &new, debt)?;
         if let Some(client) = client.filter(|_| charge.is_some_and(|c| c.unpaid)) {
-            hold(db, id, &client, self.config.loss_hold)?;
+            hold_client(db, id, &client, self.config.loss_hold)?;
         }
-        store(db, id, charge)
+        Ok(store_charge(db, id, charge)?)
     }
 
     /// `id`'s signed transactions, once sent.
@@ -1345,22 +1347,20 @@ fn unheld(
     }
 }
 
-/// Store `checked` as `id`, queued in its identity's row, in place of a failed one.
-fn insert(
+/// Store `checked` as `id`, its transaction `tx`, queued in its identity's row, in place
+/// of a failed one.
+fn insert_queued(
     db: &Connection,
-    id: B256,
-    wallet: Address,
+    (id, wallet, tx, deadline, client): (B256, Address, String, u64, Option<String>),
     checked: &Checked,
-    deadline: u64,
-    client: Option<String>,
-) -> Result<(), Error> {
+) -> rusqlite::Result<()> {
     let (platform, id_node) = checked.identity;
     let row = params![
         &platform[..],
         &id_node[..],
         &id[..],
         &wallet[..],
-        serde_json::to_string(&checked.tx)?,
+        tx,
         word(checked.net),
         word(checked.l1_fee_bound),
         deadline,
@@ -1486,7 +1486,7 @@ fn book_ledger(
 }
 
 /// Hold `client`'s IP until `loss_hold` past `id`'s first unpaid charge.
-fn hold(
+fn hold_client(
     db: &Connection,
     id: B256,
     client: &str,
@@ -1507,15 +1507,18 @@ fn hold(
 }
 
 /// Store `charge` in `id`'s [`CHARGE`] columns, all NULL for none.
-fn store(db: &Connection, id: B256, charge: Option<Charge>) -> Result<(), Error> {
-    let amount = |f: fn(&Charge) -> U256| charge.as_ref().map(|c| word(f(c)));
+fn store_charge(
+    db: &Connection,
+    id: B256,
+    charge: Option<Charge>,
+) -> rusqlite::Result<()> {
     db.execute(
         &format!("UPDATE identities SET ({CHARGE}) = (?2, ?3, ?4, ?5, ?6) WHERE id = ?1"),
         params![
             &id[..],
-            amount(|c| c.spent),
-            amount(|c| c.refunded),
-            amount(|c| c.loss),
+            charge.map(|c| word(c.spent)),
+            charge.map(|c| word(c.refunded)),
+            charge.map(|c| word(c.loss)),
             charge.map(|c| c.unpaid),
             charge.map(|c| c.unattributed)
         ],
