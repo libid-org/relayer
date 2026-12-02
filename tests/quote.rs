@@ -688,6 +688,39 @@ async fn an_existing_wallet_is_relayed_signing_in_again_or_by_a_live_session() {
     assert!(session.byProof, "no session by login");
 }
 
+/// A session added by a batch signs nothing at its block's time, and signs from the
+/// next second.
+#[tokio::test]
+async fn a_session_signs_from_the_second_after_its_block() {
+    let o = Onboarding::new(true).await;
+    o.land(&o.sign(&o.onboarding()).await, o.value).await;
+    let k2 = PrivateKeySigner::random();
+    let wallet = IWebWallet::new(o.wallet, &o.owner);
+    let session = wallet.sessionOf(key_of(&o.k)).call().await.unwrap();
+    let add = (session.identity, key_of(&k2), admin());
+    let add = call(
+        o.wallet,
+        U256::ZERO,
+        IWebWallet::addSessionCall::new(add).abi_encode(),
+    );
+    let b = Batch(vec![add], U256::ZERO, vec![&o.k], None);
+    o.land(&o.authorize(&b, Some(&[CALL_GAS])).await, U256::ZERO)
+        .await;
+    let refund = o.repay(o.value + U256::from(CLAIMED / 100));
+    let by_k2 = Batch(vec![refund], U256::ZERO, vec![&k2], None);
+    let check = async || {
+        let data = o.authorize(&by_k2, Some(&[CALL_GAS])).await;
+        o.check_at(&data, GAS_LIMIT).await.err()
+    };
+    let early = check().await;
+    assert!(matches!(early, Some(Refusal::SignInMissing)), "{early:?}");
+    o.owner.evm_mine(None).await.unwrap();
+    let late = check().await;
+    let max = o.config().repay_gas_limit;
+    let live = matches!(late, Some(Refusal::GasLimitTooHigh { max: m }) if m == max);
+    assert!(live, "{late:?}");
+}
+
 /// A new device signs in alone: its login at the head of the batch adds K2, K2 alone
 /// signs the batch, and it is quoted and lands. After another call the same login
 /// signs nothing.
@@ -761,7 +794,8 @@ async fn floors_are_at_most_the_run_and_the_run_past_8_calls() {
     assert_eq!(q.call_gas, vec![run; 9]);
 }
 
-/// A session batch over `session_gas_limit` is `GasLimitTooHigh`; one of an identity
+/// A session batch over `session_gas_limit`, and a repay batch quoted over
+/// `repay_gas_limit`, are `GasLimitTooHigh`; one of an identity
 /// that owes a debt is `DebtOwed`, and its quote shows
 /// the debt. A repay batch, refund calls alone, whose refund covers its gas and the
 /// debt, clears it; then the identity's session batches are sponsored until its window
@@ -787,6 +821,14 @@ async fn a_debt_is_repaid_before_session_batches_fill_their_window() {
         o.quote_with(&o.config(), &repay).await,
         o.quote_with(&o.config(), &session()).await,
     );
+    let tight = Config {
+        repay_gas_limit: qr.gas_limit - 1,
+        ..o.config()
+    };
+    let over = o.try_quote(&tight, &repay).await;
+    let capped =
+        matches!(over, Err(Refusal::GasLimitTooHigh { max }) if max == qr.gas_limit - 1);
+    assert!(capped, "{over:?}");
     let config = Config {
         per_node: format!("{}/1h", qr.gas_limit + qs.gas_limit)
             .parse()

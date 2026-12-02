@@ -507,10 +507,17 @@ async fn a_loss_is_owed_until_an_onboarding_repays_it() {
     let surcharge = wei(&quote, "minRefund") * U256::from(10) / U256::from(100);
     assert_eq!(wei(&quote, "surcharge"), surcharge);
     let short = o.request_for(&o.batch(o.repay(o.value + first))).await;
+    let latest = o.owner.get_block_by_number(Default::default()).await;
+    let base = latest.unwrap().unwrap().header.base_fee_per_gas.unwrap();
     let (code, low) = s.relay(&short).await;
     assert_eq!((code, name(&low)), (400, "RefundTooLow"), "{low}");
-    assert!(
-        wei(&low["error"]["args"], "required") > o.value + first,
+    // The check's price: its gas limit at the floor, the base fee grown over the window.
+    let floor = relayer::config::Eip1559::L1.grow(base.into(), 5);
+    let price = U256::from(short.gas_limit) * U256::from(floor);
+    let surcharge = price * U256::from(o.config().fee_percent) / U256::from(100);
+    assert_eq!(
+        wei(&low["error"]["args"], "required"),
+        o.value + price + surcharge + first,
         "{low}"
     );
     let (code, accepted) = s.relay(&request).await;
@@ -636,12 +643,9 @@ async fn per_ip_limits_hold_a_client_whose_batch_did_not_repay() {
     assert!(refused["error"]["args"]["until"].as_u64().unwrap() % 3600 == 0);
     ledger.execute("DELETE FROM windows", []).unwrap();
     assert_eq!(s.relay_from(&request, b).await.0, 202, "held from B");
-    // Had identity 2 repaid a batch, A would serve it: B's request dropped, its node
-    // counting a repay.
-    ledger.execute("DELETE FROM identities", []).unwrap();
-    ledger.execute("UPDATE nodes SET repays = 1", []).unwrap();
-    let (code, served) = s.relay_from(&request, a).await;
-    assert_eq!(code, 202, "{served}");
+    o.other_identity(1).await;
+    let (code, served) = s.relay_from(&o.new_device(2).await, a).await;
+    assert_eq!(code, 202, "repaid, yet held: {served}");
 }
 
 /// A browser's preflight of a relay is answered for any origin.

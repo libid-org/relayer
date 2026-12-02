@@ -542,12 +542,15 @@ async fn a_stranger_learns_nothing_of_a_queued_batch() {
 /// deadline, by a 0-value self-send at its nonce, +10% on both fees and its cap at least
 /// twice the base fee. Lost by the node with the base fee below its cap, that cancel is
 /// sent again; above it, a new one is signed. `cancelled`, its id is not queued again,
-/// its cost is its identity's debt, and its row is busy until `receipt_lag_blocks`
-/// pass; then the next onboarding repays it.
+/// its cost is added to its identity's debt, and its row is busy until
+/// `receipt_lag_blocks` pass; then the next onboarding repays it. A cancel of a repay
+/// is not a failed repay.
 #[tokio::test]
 async fn a_send_priced_out_is_cancelled_when_its_window_ends() {
     let (o, path) = (Onboarding::new(true).await, db("cancel"));
     let r = o.start(&path).await.unwrap();
+    let owed = U256::from(1_000_000_000u64);
+    owe(&path, (o.create.platform_id, o.create.id_node), owed);
     let m = o.config().max_fee_percent.into();
     let (id, request, sent, _) = o.priced_out(&r, m).await;
     let latest = o.owner.get_block_by_number(Default::default()).await;
@@ -592,7 +595,7 @@ async fn a_send_priced_out_is_cancelled_when_its_window_ends() {
     let cost = U256::from(landed.gas_used) * U256::from(landed.effective_gas_price);
     assert_eq!(
         relayer::stats::stats(&path).unwrap().debt,
-        cost,
+        owed + cost,
         "not the cancel's"
     );
     let retry = o.onboard(&r, o.longest() - 1).await;
@@ -608,7 +611,7 @@ async fn a_send_priced_out_is_cancelled_when_its_window_ends() {
     o.owner.anvil_mine(Some(lag), None).await.unwrap();
     r.tick().await.unwrap();
     let retry = o.onboard(&r, o.longest() - 1).await;
-    assert!(retry.is_ok(), "{retry:?}");
+    assert!(retry.is_ok(), "a cancelled repay failed: {retry:?}");
 }
 
 /// A send the node lost that no longer runs is cancelled at once, inside its window,
@@ -710,12 +713,15 @@ async fn a_foreign_transaction_at_a_stored_nonce_pauses_sending() {
 /// no longer covers fails a send for `value + limit × floor + k × U`; one it covers
 /// sends. A balance below a send's worst cost fails it unpaused, and one of exactly
 /// `gasLimit × maxFeePerGas + k × U + value` sends, within the refund's L1 part, and
-/// is the relayer's charge when its receipt does not parse.
+/// is the relayer's charge when its receipt does not parse. A debt that leaves the
+/// refund just its check's price lowers the cap by the bound's rise.
 #[tokio::test]
 async fn a_balance_of_the_worst_cost_sends_on_an_op_stack_chain() {
     let o = Onboarding::new(true).await;
     let mut config = o.config();
     config.l1_fee = L1Fee::OpStack;
+    // M well over the floor, so the cover sets the cap.
+    (config.max_fee_percent, config.max_cancel_fee_percent) = (1000, 2000);
     // An oracle whose `getL1FeeUpperBound` is `wei`.
     let oracle = async |wei: u128| {
         o.set_code(ORACLE, &format!("7f{wei:064x}5f5260205ff3"))
@@ -742,6 +748,18 @@ async fn a_balance_of_the_worst_cost_sends_on_an_op_stack_chain() {
     };
     assert_eq!(refund, o.refund());
     oracle(10 * gwei).await;
+    // The debt that leaves `R - value` exactly the check's price.
+    let (net, identity) = (
+        o.refund() - o.value,
+        (o.create.platform_id, o.create.id_node),
+    );
+    owe(&path, identity, net);
+    let priced = r.relay(&request).await;
+    let Err(Refusal::RefundTooLow { required: due, .. }) = priced else {
+        panic!("{priced:?}")
+    };
+    let owed = net - (due - o.value - net);
+    owe(&path, identity, owed);
     assert_eq!(r.relay(&request).await.unwrap(), id);
     oracle(20 * gwei).await;
     o.set_balance(o.relayer_address, U256::from(1)).await;
@@ -769,11 +787,17 @@ async fn a_balance_of_the_worst_cost_sends_on_an_op_stack_chain() {
     let stats = relayer::stats::stats(&path).unwrap();
     assert_eq!(
         (stats.spent, stats.debt),
-        (worst - o.value, U256::ZERO),
+        (worst - o.value, owed),
         "not the send's worst without its value"
     );
     o.assert_within_refund(&hashes, k_u * U256::from(2)).await;
     let t = o.tx(hashes[0]).await.inner;
+    let covered = (net - owed - k_u * U256::from(2)) / U256::from(t.gas_limit());
+    assert!(
+        U256::from(t.max_fee_per_gas()) <= covered,
+        "the cap {} is over what the debt leaves, {covered}",
+        t.max_fee_per_gas()
+    );
     let cap = U256::from(t.gas_limit()) * U256::from(t.max_fee_per_gas());
     assert_eq!(worst, cap + k_u * U256::from(2) + o.value);
     let floor = U256::from(relayer::config::Eip1559::L1.grow(base, 5));
