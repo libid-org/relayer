@@ -137,7 +137,7 @@ struct Charge {
     refunded: U256,
     /// What of it its identity owes: `spent - refunded`, or 0 for the relayer's own.
     loss: U256,
-    /// It ran and did not repay: it reverted or skipped its refund.
+    /// It landed, reverted or not, with no refund in its block.
     unpaid: bool,
     /// The relayer cannot tell what landed: the debt its row was admitted to repay is
     /// taken as repaid.
