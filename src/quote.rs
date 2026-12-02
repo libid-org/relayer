@@ -107,16 +107,6 @@ pub struct Quote {
 }
 
 impl Draft {
-    /// [`Self::quote_with`] an identity that owes nothing, with no surcharge.
-    pub async fn quote<P: Provider>(
-        &self,
-        provider: &P,
-        config: &Config,
-    ) -> Result<Quote, Refusal> {
-        self.quote_with(provider, config, |_| Ok(Terms::default()))
-            .await
-    }
-
     /// Quote this draft against `config` on the chain `provider` reads, and its
     /// identity's `terms`.
     pub async fn quote_with<P: Provider>(

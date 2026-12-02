@@ -303,16 +303,6 @@ impl Refusal {
 }
 
 impl Request {
-    /// [`Self::check_with`] an identity that owes nothing, with no surcharge.
-    pub async fn check<P: Provider>(
-        &self,
-        provider: &P,
-        config: &Config,
-    ) -> Result<Checked, Refusal> {
-        self.check_with(provider, config, |_| Ok(Terms::default()))
-            .await
-    }
-
     /// Check this request against `config` on the chain `provider` reads, and its
     /// identity's `terms`, and set its gas limit from its simulation.
     pub async fn check_with<P: Provider>(

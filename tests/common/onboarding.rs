@@ -102,6 +102,14 @@ macro_rules! mined {
     };
 }
 
+/// `calls` sent with `value`, signed by `keys`, below quorum with proofs when `.3`.
+struct Batch<'a>(
+    Vec<Execution>,
+    U256,
+    Vec<&'a PrivateKeySigner>,
+    Option<Vec<CallProof>>,
+);
+
 /// A stack on a fresh anvil, a paid verifier as X's version 2, and K's
 /// not-yet-created wallet, its handle escrowed for unless `escrowed` is false.
 struct Onboarding {
@@ -439,6 +447,60 @@ impl Onboarding {
         assert!(sent.await.unwrap().get_receipt().await.unwrap().status());
     }
 
+    /// `b`'s data signing the floors `call_gas`; with `None`, a draft a stranger signs
+    /// at zero floors.
+    async fn authorize(&self, b: &Batch<'_>, call_gas: Option<&[u64]>) -> Bytes {
+        let w = IWebWallet::new(self.wallet, &self.owner);
+        let (nonce, salt) = match self.path().await {
+            None => (
+                w.getNonce_1().call().await.unwrap(),
+                w.eip712Domain().call().await.unwrap().salt,
+            ),
+            Some(_) => (U256::ZERO, wallet_salt(B256::ZERO, 0)),
+        };
+        let (now, version) = (self.now().await, self.stack.release.version);
+        let message = ExecuteMessage {
+            execution_calldata: encode_executions(&b.0),
+            value: b.1,
+            at: U48::from(now),
+            nonce,
+            deadline: U48::from(now + self.longest()),
+            call_gas: match call_gas {
+                Some(floors) => floors.iter().map(|&g| U256::from(g)).collect(),
+                None => vec![U256::ZERO; b.0.len()],
+            },
+        };
+        let mut digest = message.digest(self.chain_id, self.wallet, version, salt);
+        if b.3.is_some() {
+            digest = below_quorum_hash(digest, message.at, &key_of(b.2[0]));
+        }
+        let stranger = PrivateKeySigner::random();
+        let signatures = b.2.iter().map(|k| {
+            let signer = if call_gas.is_some() { *k } else { &stranger };
+            let signature = signer.sign_hash_sync(&digest).unwrap().as_bytes();
+            SessionSignature {
+                key: key_of(k),
+                signature: signature.to_vec().into(),
+            }
+        });
+        let (signatures, calls) = (signatures.collect(), b.3.clone().unwrap_or_default());
+        message.authorized_data(ExecuteAuthorization {
+            signatures,
+            calls,
+            ..Default::default()
+        })
+    }
+
+    /// The request for `data` on the wallet's current path, priced at `gas_limit`.
+    async fn request_at(&self, data: &Bytes, gas_limit: u64) -> Request {
+        let create = self.path().await;
+        Request {
+            create,
+            gas_limit,
+            ..self.request(data.clone())
+        }
+    }
+
     async fn start(&self, db: &Path) -> Result<Relayer<DynProvider>, String> {
         let started = Relayer::start(self.relayer.clone(), self.config(), db).await;
         started.map_err(|e| e.to_string())
@@ -576,6 +638,11 @@ fn db(name: &str) -> PathBuf {
     let dir = dir.join(format!("{name}-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("relayer.db")
+}
+
+/// The terms of an identity that owes nothing, with no surcharge.
+fn owing_nothing(_: relayer::check::Identity) -> Result<relayer::check::Terms, String> {
+    Ok(relayer::check::Terms::default())
 }
 
 /// Included, not reverted.

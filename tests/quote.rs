@@ -26,63 +26,11 @@ alloy::sol! { function transfer(address to, uint256 amount) returns (bool); }
 const SWALLOWER: &str =
     "366019575a60015560006000600160006000305af1600055005b6117705b6001900380601d5700";
 
-/// `calls` sent with `value`, signed by `keys`, below quorum with proofs when `.3`.
-struct Batch<'a>(
-    Vec<Execution>,
-    U256,
-    Vec<&'a PrivateKeySigner>,
-    Option<Vec<CallProof>>,
-);
-
 impl Onboarding {
     /// `calls` after a login, proof `n`, of a key of `n`s: a batch the relayer pays for.
     fn signing_in(&self, n: u8, calls: Vec<Execution>) -> Vec<Execution> {
         let key = Bytes::from([n; 20]);
         [vec![self.login(&key, n)], calls].concat()
-    }
-
-    /// `b`'s data signing the floors `call_gas`; with `None`, a draft a stranger signs
-    /// at zero floors.
-    async fn authorize(&self, b: &Batch<'_>, call_gas: Option<&[u64]>) -> Bytes {
-        let w = IWebWallet::new(self.wallet, &self.owner);
-        let (nonce, salt) = match self.path().await {
-            None => (
-                w.getNonce_1().call().await.unwrap(),
-                w.eip712Domain().call().await.unwrap().salt,
-            ),
-            Some(_) => (U256::ZERO, wallet_salt(B256::ZERO, 0)),
-        };
-        let (now, version) = (self.now().await, self.stack.release.version);
-        let message = ExecuteMessage {
-            execution_calldata: encode_executions(&b.0),
-            value: b.1,
-            at: U48::from(now),
-            nonce,
-            deadline: U48::from(now + self.longest()),
-            call_gas: match call_gas {
-                Some(floors) => floors.iter().map(|&g| U256::from(g)).collect(),
-                None => vec![U256::ZERO; b.0.len()],
-            },
-        };
-        let mut digest = message.digest(self.chain_id, self.wallet, version, salt);
-        if b.3.is_some() {
-            digest = below_quorum_hash(digest, message.at, &key_of(b.2[0]));
-        }
-        let stranger = PrivateKeySigner::random();
-        let signatures = b.2.iter().map(|k| {
-            let signer = if call_gas.is_some() { *k } else { &stranger };
-            let signature = signer.sign_hash_sync(&digest).unwrap().as_bytes();
-            SessionSignature {
-                key: key_of(k),
-                signature: signature.to_vec().into(),
-            }
-        });
-        let (signatures, calls) = (signatures.collect(), b.3.clone().unwrap_or_default());
-        message.authorized_data(ExecuteAuthorization {
-            signatures,
-            calls,
-            ..Default::default()
-        })
     }
 
     async fn quote_with(&self, config: &Config, b: &Batch<'_>) -> Quote {
@@ -95,23 +43,15 @@ impl Onboarding {
             create: self.path().await,
             data: self.authorize(b, None).await,
         };
-        draft.quote(&self.relayer, config).await
-    }
-
-    /// The request for `data` on the wallet's current path, priced at `gas_limit`.
-    async fn request_at(&self, data: &Bytes, gas_limit: u64) -> Request {
-        let create = self.path().await;
-        Request {
-            create,
-            gas_limit,
-            ..self.request(data.clone())
-        }
+        draft.quote_with(&self.relayer, config, owing_nothing).await
     }
 
     /// The relayer's check of `data` at `gas_limit`, without sending.
     async fn check_at(&self, data: &Bytes, gas_limit: u64) -> Result<Checked, Refusal> {
         let request = self.request_at(data, gas_limit).await;
-        request.check(&self.relayer, &self.config()).await
+        request
+            .check_with(&self.relayer, &self.config(), owing_nothing)
+            .await
     }
 
     /// Onboards, then adds K2, an admin session, and K3 and K4, below quorum, whose
@@ -302,7 +242,10 @@ async fn the_create_path_lands_at_the_relay_time_limit() {
         create: None,
         data: o.authorize(&again, None).await,
     };
-    let refused = draft.quote(&o.relayer, &o.config()).await.err();
+    let refused = draft
+        .quote_with(&o.relayer, &o.config(), owing_nothing)
+        .await
+        .err();
     let no_sign_in = matches!(refused, Some(Refusal::SignInMissing));
     assert!(no_sign_in, "{refused:?}");
 }
@@ -349,7 +292,10 @@ async fn session_batches_are_quoted_within_the_gas_margin() {
         create: None,
         data: message.authorized_data(authorization),
     };
-    let q3 = draft.quote(&o.relayer, &o.config()).await.unwrap();
+    let q3 = draft
+        .quote_with(&o.relayer, &o.config(), owing_nothing)
+        .await
+        .unwrap();
     assert_eq!((q3.gas_limit, &q3.call_gas), (q.gas_limit, &q.call_gas));
     o.send(&o.request_at(&data, q.gas_limit).await).await;
 
@@ -420,7 +366,10 @@ async fn cuts_at_their_calldata_floor_are_quoted_the_whole_run() {
         create: None,
         data: data.clone(),
     };
-    let q = draft.quote(&o.relayer, &o.config()).await.unwrap();
+    let q = draft
+        .quote_with(&o.relayer, &o.config(), owing_nothing)
+        .await
+        .unwrap();
     let run = o.simulated(&data, o.value).await.gas_used;
     // The floor of the wide call's bytes and of at most 2000 more.
     let floor = 21_000 + 40 * 40_000;
@@ -543,7 +492,10 @@ async fn an_existing_wallet_relays_and_a_skipped_refund_costs_gas_and_value() {
             create,
             ..request.clone()
         };
-        let refused = request.check(&o.relayer, &unsupported).await.err();
+        let refused = request
+            .check_with(&o.relayer, &unsupported, owing_nothing)
+            .await
+            .err();
         let named = matches!(refused, Some(Refusal::UnsupportedRelease { version: v }) if v == version);
         assert!(named, "{wallet}: {refused:?}");
     }
@@ -583,7 +535,10 @@ async fn an_existing_wallet_relays_and_a_skipped_refund_costs_gas_and_value() {
         create: path(id_node),
         ..request.clone()
     };
-    let refused = created.check(&o.relayer, &unsupported).await.err();
+    let refused = created
+        .check_with(&o.relayer, &unsupported, owing_nothing)
+        .await
+        .err();
     let own = matches!(refused, Some(Refusal::UnsupportedRelease { version: 1 }));
     assert!(own, "{refused:?}");
     let moved = U256::from(2) << 160 | U256::from_be_slice(release.as_slice());
@@ -781,7 +736,13 @@ async fn floors_are_at_most_the_run_and_the_run_past_8_calls() {
             create,
             data,
         };
-        (draft.quote(&o.relayer, &o.config()).await.unwrap(), run)
+        (
+            draft
+                .quote_with(&o.relayer, &o.config(), owing_nothing)
+                .await
+                .unwrap(),
+            run,
+        )
     };
     let burn = call(burner, U256::ZERO, vec![]);
     let b = Batch(
