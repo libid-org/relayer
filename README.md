@@ -39,25 +39,27 @@ failed one an hour after it failed.
   ledger and in the identity's debt. The ledger's `spent` adds the send's gas
   and L1 fee, plus its value when its refund was skipped; its `repaid` adds
   `R - value` when the key's balance over the send's block shows the refund
-  landed, so it counts the surplus of every landed batch. A send that reverted
-  because a copy of its batch landed first in that block is refunded too. A loss, what was spent beyond what was repaid, adds to the identity's
-  debt; a landed refund clears the debt it was admitted to repay. A cancel,
-  the relayer's own send priced out of its window, adds to `spent` alone: the
-  relayer's loss, which the surcharge spreads. So does a charge the relayer
-  cannot attribute, its balances unread `receipt_lag_blocks` after its receipt
-  or its receipt unparsed, which also clears the debt its batch was admitted
-  to repay: the doubt goes to the identity. A charge a reorg replaces is subtracted first,
-  from the debt, the ledger, and whether the identity repaid or failed a repay.
+  landed, so it counts the surplus of every landed batch. A send that
+  reverted because a copy of its batch landed first in that block is
+  refunded too. A loss, what was spent beyond what was repaid, adds to the
+  identity's debt; a landed refund clears the debt it was admitted to repay.
+  A cancel, the relayer's own send priced out of its window, adds to `spent`
+  alone: the relayer's loss, which the surcharge spreads. So does a charge
+  the relayer cannot attribute, its balances unread `receipt_lag_blocks`
+  after its receipt or its receipt unparsed, which also clears the debt its
+  batch was admitted to repay: the doubt goes to the identity. A charge a
+  reorg replaces is subtracted first, from the debt, the ledger, and whether
+  the identity repaid or failed a repay.
 - Quoted or relayed, an identity with a debt is `DebtOwed` (`args.debt`) for
-  any batch but a repay batch: a session batch of refund calls only, at most
+  any batch but a repay: a session batch of refund calls only, at most
   `repay_gas_limit` (`/v1/config`'s `repayGasLimit`), or a sign-in, an
-  onboarding or a login of an existing wallet. A sign-in is the way out for
-  an identity with no live session, and on chain 1, where onboarding is
-  unsponsored, a login is the only one. Its refund must cover its gas, the
-  debt and the surcharge, or it is `RefundTooLow`. A repay that runs without repaying, reverted or its refund
-  skipped with no refund in its block, ends the identity's sponsorship: `RepayFailed`. A cancel, a
-  charge the relayer cannot attribute, or a failure before broadcast, does
-  not.
+  onboarding or a login of an existing wallet. An identity with no live
+  session repays with a sign-in; on chain 1, where onboarding is
+  unsponsored, with a login. Its refund must cover its gas, the debt and the
+  surcharge, or it is `RefundTooLow`. A repay that runs without repaying,
+  reverted or its refund skipped with no refund in its block, ends the
+  identity's sponsorship: `RepayFailed`. A cancel, a charge the relayer
+  cannot attribute, or a failure before broadcast, does not.
 - While the ledger's `spent` is above its `repaid`, quotes and checks add a
   surcharge of `fee_percent` of the price.
 - Under `min_balance` sending pauses until the key is funded.
