@@ -315,6 +315,11 @@ before requests in flight finish.
 - A reorg deeper than `receipt_lag_blocks` that removes a paid send after its
   row is dropped leaves the key's nonce behind the ledger with nothing to send
   again: sending waits for that nonce, and start refuses with nonce drift.
+- A stranger's copy of a batch that lands in an earlier block than the
+  relayer's cancel is booked as the cancel alone: the relayer's loss, the
+  identity's debt kept. The wallet's consumed nonce cannot attribute the
+  batch, as another batch or operation of the wallet can consume it, and
+  execution emits no event that names the batch.
 
 ## Build
 
