@@ -1814,6 +1814,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bytesize"
+version = "1.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e93abca9e28e0a1b9877922aacb20576e05d4679ffa78c3d6dc22a26a216659"
+
+[[package]]
 name = "c-kzg"
 version = "2.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3432,8 +3438,9 @@ dependencies = [
 [[package]]
 name = "libid-limits"
 version = "0.9.0"
-source = "git+https://github.com/libid-org/libID-rs?rev=e38d0e44a759d9b7bfaf5954980adf09ae4b36d0#e38d0e44a759d9b7bfaf5954980adf09ae4b36d0"
+source = "git+https://github.com/libid-org/libID-rs?rev=5bdfdf0442cd887659dd22a97b7e36fadbaa6922#5bdfdf0442cd887659dd22a97b7e36fadbaa6922"
 dependencies = [
+ "bytesize",
  "forwarded-header-value",
  "http 1.5.0",
  "humantime",

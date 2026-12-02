@@ -20,7 +20,7 @@ clap = { version = "4", features = ["derive", "env"] }
 humantime-serde = "1"
 libid-contracts.workspace = true
 # Window limits and the client-IP reader, shared with the notary.
-libid-limits = { git = "https://github.com/libid-org/libID-rs", rev = "e38d0e44a759d9b7bfaf5954980adf09ae4b36d0" }
+libid-limits = { git = "https://github.com/libid-org/libID-rs", rev = "5bdfdf0442cd887659dd22a97b7e36fadbaa6922" }
 libid-signer = "0.9"
 prometheus-client = "0.25"
 rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
