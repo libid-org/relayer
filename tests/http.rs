@@ -670,3 +670,109 @@ async fn a_browser_preflight_is_allowed() {
         .unwrap()
         .contains("POST"));
 }
+
+impl Server {
+    /// `request` relayed from `ip` and its send broadcast; then a stranger's copy of
+    /// the same signed batch, outbidding the send, mined in the same block. The copy
+    /// lands and pays the relayer its refund; the relayer's send reverts. Its status.
+    async fn copied_ahead(&self, o: &Onboarding, request: &Request, ip: Option<&str>) -> Value {
+        let (code, accepted) = self.relay_from(request, ip).await;
+        assert_eq!(code, 202, "{accepted}");
+        o.owner.anvil_set_auto_mine(false).await.unwrap();
+        self.service.tick().await;
+        let stranger = o.owner.get_accounts().await.unwrap()[0];
+        let gwei = 1_000_000_000u128;
+        let copy = o.outer(&request.data, o.value).await.with_from(stranger);
+        let copy = copy
+            .with_max_fee_per_gas(1000 * gwei)
+            .with_max_priority_fee_per_gas(500 * gwei);
+        let copy = *o.owner.send_transaction(copy).await.unwrap().tx_hash();
+        let block = o.owner.get_block_number().await.unwrap();
+        o.owner.evm_mine(None).await.unwrap();
+        o.owner.anvil_set_auto_mine(true).await.unwrap();
+        let landed = o.owner.get_transaction_receipt(copy).await.unwrap().unwrap();
+        assert!(landed.status(), "the copy reverted");
+        assert_eq!(landed.block_number, Some(block + 1));
+        let done = self.settle(o, &accepted["id"], "included").await;
+        assert_eq!(done["reverted"], true, "{done}");
+        // Over that block the relayer's balance rose by R - value less its send's cost.
+        let balance = |n: u64| o.owner.get_balance(o.relayer_address).block_id(n.into());
+        let (parent, at) = (balance(block).await.unwrap(), balance(block + 1).await.unwrap());
+        let net = o.refund() - o.value;
+        assert!(at + cost(o, &done).await >= parent + net, "not repaid in its block");
+        done
+    }
+}
+
+/// An identity with a debt signs an onboarding that repays it. A stranger copies the
+/// broadcast batch and lands it first, so the relayer is paid R in that block and its
+/// own send reverts. The identity repaid; its sponsorship does not end.
+#[tokio::test]
+async fn a_repay_a_stranger_lands_first_does_not_end_sponsorship() {
+    let (o, path) = (Onboarding::new(true).await, db("copied-repay"));
+    let s = Server::start(&o, o.config(), &path, Duration::from_secs(3600)).await;
+    owe(&path, (o.create.platform_id, o.create.id_node), U256::from(LINK_FEE));
+    let request = o.request_for(&o.onboarding()).await;
+    s.copied_ahead(&o, &request, None).await;
+    s.past_lag(&o).await;
+    let (code, served) = s.relay(&o.new_device(2).await).await;
+    assert_eq!(code, 202, "repaid in its block, yet refused: {served}");
+}
+
+/// An honest onboarding that a stranger copies and lands first paid the relayer R in
+/// its block: it holds no client IP, and a new identity from that IP is served.
+#[tokio::test]
+async fn a_batch_a_stranger_lands_first_holds_no_client_ip() {
+    let (mut o, path) = (Onboarding::new(true).await, db("copied-held"));
+    let config = Config {
+        per_ip: Some(relayer::config::PER_IP_GAS.parse().unwrap()),
+        ..o.config()
+    };
+    let s = Server::start(&o, config, &path, Duration::from_secs(3600)).await;
+    let a = Some("203.0.113.7");
+    let request = o.request_for(&o.onboarding()).await;
+    s.copied_ahead(&o, &request, a).await;
+    s.past_lag(&o).await;
+    o.other_identity(1).await;
+    let (code, served) = s.relay_from(&o.request_for(&o.onboarding()).await, a).await;
+    assert_eq!(code, 202, "held after a batch that repaid: {served}");
+}
+
+/// A request that fails before its send costs the relayer nothing: its gas does not
+/// stay counted in its client's window, and the client's next request is served.
+#[tokio::test]
+async fn a_request_that_fails_unsent_spends_none_of_its_clients_window() {
+    let (o, path) = (Onboarding::new(true).await, db("unsent-window"));
+    let probe = o.request_for(&o.onboarding()).await;
+    let limit = o.limit(&probe.data, o.value).await;
+    let room = limit + limit / 2;
+    let config = Config {
+        max_gas_limit: room,
+        per_ip: Some(format!("{room}/1h").parse().unwrap()),
+        ..o.config()
+    };
+    let s = Server::start(&o, config, &path, Duration::from_secs(3600)).await;
+    let a = Some("203.0.113.7");
+    let (now, calls) = (o.now().await, encode_executions(&o.onboarding()));
+    let data = o.sign_until(calls, o.value, now, now + o.longest());
+    let stale = Request {
+        gas_limit: room,
+        ..o.request(data)
+    };
+    let (code, accepted) = s.relay_from(&stale, a).await;
+    assert_eq!(code, 202, "{accepted}");
+    let late = now + o.longest() - 2;
+    o.owner.anvil_set_next_block_timestamp(late).await.unwrap();
+    o.owner.evm_mine(None).await.unwrap();
+    s.service.tick().await;
+    let path = format!("/v1/relay/{}", accepted["id"].as_str().unwrap());
+    let (_, failed) = s.call(&path, None).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert_eq!(o.relayer_nonce().await, 0, "sent");
+    let fresh = Request {
+        gas_limit: room,
+        ..o.request_for(&o.onboarding()).await
+    };
+    let (code, served) = s.relay_from(&fresh, a).await;
+    assert_eq!(code, 202, "nothing was sent, yet: {served}");
+}
