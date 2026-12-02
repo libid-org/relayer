@@ -72,11 +72,8 @@ pub type Identity = (B256, B256);
 /// What the relayer pays for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// A batch that signs its wallet in; `onboarding` when the wallet has no code.
-    SignIn {
-        /// The batch creates its wallet.
-        onboarding: bool,
-    },
+    /// A batch that signs its wallet in.
+    SignIn,
     /// A batch of an existing wallet signed only by sessions live at its `at`.
     Session,
     /// A session batch of refund calls only.
@@ -97,7 +94,7 @@ impl Kind {
     /// The highest gas limit of its kind.
     pub(crate) fn max_gas(self, config: &Config) -> u64 {
         match self {
-            Self::SignIn { .. } => config.max_gas_limit,
+            Self::SignIn => config.max_gas_limit,
             Self::Session => config.session_gas_limit,
             Self::Repay => config.repay_gas_limit,
         }
@@ -439,7 +436,7 @@ pub(crate) async fn kind<P: Provider>(
         Ok(()) if new && !config.sponsor_onboarding => {
             Err(Refusal::OnboardingUnsponsored)
         }
-        Ok(()) => Ok(Kind::SignIn { onboarding: new }),
+        Ok(()) => Ok(Kind::SignIn),
         Err(Refusal::SignInMissing) if !new => {
             let at = message.at.to::<u64>();
             if !live(provider, wallet, authorization, at).await? {
