@@ -210,9 +210,9 @@ const CANCEL_PERCENTILE: f64 = 90.0;
 /// for the next tick.
 const FAILING_TICK: Duration = Duration::from_secs(5);
 
-/// How long a failed request stays readable, in seconds, unless its identity's next
-/// request replaces it.
-const FAILED_KEPT: u64 = 3600;
+/// How long a failed request stays readable, unless its identity's next request
+/// replaces it.
+const FAILED_KEPT: Duration = Duration::from_secs(3600);
 
 /// The windows of an identity's session batches' gas.
 const NODE_GAS: &str = "node-gas";
@@ -677,7 +677,11 @@ impl<P: Provider> Relayer<P> {
             "DELETE FROM identities WHERE \
              (loss IS NOT NULL AND block + ?1 <= ?2) \
              OR (status = 'failed' AND at <= unixepoch() - ?3)",
-            params![self.config.receipt_lag_blocks, head.number, FAILED_KEPT],
+            params![
+                self.config.receipt_lag_blocks,
+                head.number,
+                FAILED_KEPT.as_secs()
+            ],
         )?;
         tx.execute(
             "DELETE FROM windows WHERE window_start + window_secs <= unixepoch()",
