@@ -41,7 +41,7 @@ failed one an hour after it failed.
   `R - value` when the key's balance over the send's block shows the refund
   landed, so it counts the surplus of every landed batch. A send that
   reverted because a copy of its batch landed first in that block is
-  refunded too. A loss, what was spent beyond what was repaid, adds to the
+  refunded too, and adds R: its send fronted no value. A loss, what was spent beyond what was repaid, adds to the
   identity's debt; a landed refund clears the debt it was admitted to repay.
   A cancel, the relayer's own send priced out of its window, adds to `spent`
   alone: the relayer's loss, which the surcharge spreads. So does a charge

@@ -133,7 +133,7 @@ type Queued = (B256, String, U256, Cover, u64, Address);
 struct Charge {
     /// Its gas and L1 fee, with the value fronted when its refund was skipped.
     spent: U256,
-    /// `R - value` when its refund landed, else 0.
+    /// R less the value its send fronted when its refund landed, else 0.
     refunded: U256,
     /// What of it its identity owes: `spent - refunded`, or 0 for the relayer's own.
     loss: U256,
@@ -750,9 +750,9 @@ impl<P: Provider> Relayer<P> {
     }
 
     /// What `receipt` of `id`'s send `send`, or of a cancel, cost the relayer: its gas
-    /// and L1 fee, plus its value when a batch that ran skipped its refund; and
-    /// `R - value` refunded when the key's balance over its block rose by at least
-    /// `R - value - cost`, whoever's copy of the batch paid it. `None` while the
+    /// and L1 fee, plus its value when a batch that ran skipped its refund; and R less
+    /// the value it fronted refunded when the key's balance over its block rose by at
+    /// least that less `cost`, whoever's copy of the batch paid it. `None` while the
     /// balances are unread, until `receipt_lag_blocks` past its block, then its gas and
     /// L1 fee, unattributed. A cancel is the relayer's own; a send not refunded is
     /// unpaid.
@@ -769,18 +769,21 @@ impl<P: Provider> Relayer<P> {
         if cancel {
             return Ok(Some(Charge::borne(cost)));
         }
-        let value = match receipt.status() {
-            true => TxEnvelope::decode_2718(&mut &send[..])
-                .map_err(unreadable)?
-                .value(),
+        let value = TxEnvelope::decode_2718(&mut &send[..])
+            .map_err(unreadable)?
+            .value();
+        let fronted = match receipt.status() {
+            true => value,
             false => U256::ZERO, // a revert returns it
         };
+        // R less the value fronted: `R - value`, or R when a copy ran the batch.
+        let received = net + value - fronted;
         let block = receipt.block_number.unwrap_or_default();
         Ok(match self.balances(receipt).await {
-            Ok((parent, at)) if at + cost >= parent + net => {
-                Some(Charge::owed(cost, net, false))
+            Ok((parent, at)) if at + cost >= parent + received => {
+                Some(Charge::owed(cost, received, false))
             }
-            Ok(_) => Some(Charge::owed(cost + value, U256::ZERO, true)),
+            Ok(_) => Some(Charge::owed(cost + fronted, U256::ZERO, true)),
             Err(_) if head.number < block + self.config.receipt_lag_blocks => None,
             Err(e) => {
                 let hash = receipt.transaction_hash;

@@ -799,6 +799,22 @@ async fn a_repay_a_stranger_lands_first_does_not_end_sponsorship() {
     assert_eq!(code, 202, "repaid in its block, yet refused: {served}");
 }
 
+/// A batch a stranger lands first pays the relayer its whole refund R, its own send
+/// fronting no value: the ledger's `repaid` counts R.
+#[tokio::test]
+async fn a_batch_a_stranger_lands_first_counts_its_whole_refund() {
+    let (o, path) = (Onboarding::new(true).await, db("copied-repaid"));
+    let s = Server::start(&o, o.config(), &path, Duration::from_secs(3600)).await;
+    let request = o.request_for(&o.onboarding()).await;
+    let done = s.copied_ahead(&o, &request, None).await;
+    assert!(o.value > U256::ZERO);
+    let stats = stats(&path).unwrap();
+    assert_eq!(
+        (stats.spent, stats.repaid),
+        (cost(&o, &done).await, o.refund())
+    );
+}
+
 /// An honest onboarding that a stranger copies and lands first paid the relayer R in
 /// its block: it holds no client IP, and a new identity from that IP is served.
 #[tokio::test]
