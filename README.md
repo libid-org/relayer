@@ -38,18 +38,28 @@ failed one an hour after it failed.
 - Each charge is booked, in the transaction that stores it, in a one-row
   ledger and in the identity's debt. The ledger's `spent` adds the send's gas
   and L1 fee, plus its value when its refund was skipped; its `repaid` adds
-  `R - value` when the refund landed, so it counts the surplus of every landed
-  batch. A loss, what was spent beyond what was repaid, adds to the identity's
-  debt; a landed refund clears the debt it was admitted to repay. A charge a
-  reorg replaces is subtracted first.
-- An identity with a debt is `DebtOwed` (`args.debt`) for any batch but a
-  repay batch: a session batch of refund calls only, at most
-  `repay_gas_limit` (`/v1/config`'s `repayGasLimit`), or, with no wallet
-  yet, an onboarding. Its refund must cover its gas, the debt and the
-  surcharge. A repay that runs without repaying, reverted, its refund
-  skipped or its receipt unparsed, ends the identity's sponsorship:
-  `RepayFailed`. A cancel, or a failure before
-  broadcast, does not.
+  `R - value` when the key's balance over the send's block shows the refund
+  landed, so it counts the surplus of every landed batch. A send that
+  reverted because a copy of its batch landed first in that block is
+  refunded too. A loss, what was spent beyond what was repaid, adds to the
+  identity's debt; a landed refund clears the debt it was admitted to repay.
+  A cancel, the relayer's own send priced out of its window, adds to `spent`
+  alone: the relayer's loss, which the surcharge spreads. So does a charge
+  the relayer cannot attribute, its balances unread `receipt_lag_blocks`
+  after its receipt or its receipt unparsed, which also clears the debt its
+  batch was admitted to repay: the doubt goes to the identity. A charge a
+  reorg replaces is subtracted first, from the debt, the ledger, and whether
+  the identity repaid or failed a repay.
+- Quoted or relayed, an identity with a debt is `DebtOwed` (`args.debt`) for
+  any batch but a repay: a session batch of refund calls only, at most
+  `repay_gas_limit` (`/v1/config`'s `repayGasLimit`), or a sign-in, an
+  onboarding or a login of an existing wallet. An identity with no live
+  session repays with a sign-in; on chain 1, where onboarding is
+  unsponsored, with a login. Its refund must cover its gas, the debt and the
+  surcharge, or it is `RefundTooLow`. A repay that runs without repaying,
+  reverted or its refund skipped with no refund in its block, ends the
+  identity's sponsorship: `RepayFailed`. A cancel, a charge the relayer
+  cannot attribute, or a failure before broadcast, does not.
 - While the ledger's `spent` is above its `repaid`, quotes and checks add a
   surcharge of `fee_percent` of the price.
 - Under `min_balance` sending pauses until the key is funded.
@@ -67,8 +77,8 @@ Relative paths are read from the file's directory. Loading refuses, naming the
 setting, a zero `poll_interval`, `request_timeout`, `tick_timeout` or
 `concurrency_limit`, a `tip_percentile` outside 50 to 90, a `max_gas_limit`
 above 2^24 (EIP-7825), an `l1_margin_percent` under 100, a
-`receipt_lag_blocks` of 0, a `session_gas_limit` or `repay_gas_limit` over
-`max_gas_limit` or `per_node_gas`'s smallest window, a `max_gas_limit` over
+`receipt_lag_blocks` of 0, a `session_gas_limit` or `repay_gas_limit` of 0 or
+over `max_gas_limit` or `per_node_gas`'s smallest window, a `max_gas_limit` over
 `per_ip_gas`'s, `per_ip_gas` without `per_ip`, `sponsor_onboarding = true` on
 chain 1, an API port equal to `metrics_port`, and an empty `RELAYER_SIGNER`.
 
@@ -143,8 +153,10 @@ batch's `at`, at most `session_gas_limit` (`/v1/config`'s
 `sessionGasLimit`), its refund calls `(relayer, R, "")`
 anywhere in it and summed. Anything else is `SignInMissing`, quoted or
 relayed. A below-quorum draft's dummy signature stops its run before the
-session rules' check, so a quote adds that check's gas, measured per batch and
-per call, for a draft that carries call proofs.
+session rules' check, so a quote adds that check's gas for a draft that carries
+call proofs: `WalletGas::rules` from libid-contracts' wallet gas snapshot, a native
+refund's and each further call's, which a deeper scope proof or a larger call
+exceeds.
 
 A quote's `minRefund` is the gas price; the client signs a refund of at least
 `value + minRefund + surcharge + debt`, `debt` its identity's, and a send's fee
@@ -155,9 +167,12 @@ over a full one a relay is `WindowFull` until it ends (`args.until`). With
 `per_ip = true`, every relay names its client in its rightmost
 `X-Forwarded-For` entry, an IPv6 address keyed at its /48, or is refused as
 `BadRequest`; every batch counts in its client's windows, `per_ip_gas`, and
-one that does not repay holds its client for `loss_hold`, refusing
+one that does not repay holds its client for `loss_hold` from when it is first
+charged, a reorg that lands it again unpaid keeping that end, refusing
 identities that never repaid a batch as `ClientHeld` (`args.until`). Off, no
-header is read and nothing is held per IP.
+header is read and nothing is held per IP. A request that fails before its
+send takes its gas back out of the windows it counted in, so checking it again
+counts it once.
 
 A login in the wallet's
 own batch names the wallet as its submitter. A login at the head of the
@@ -205,10 +220,10 @@ committed: it is watched, sent again and cancelled at its window's end like
 any other.
 
 A receipt that does not parse for `node_error_ticks` ticks, once
-its nonce is mined, is charged at its send's worst cost without its value, which
-a landed send to a vouched wallet cannot lose, and its request fails
-as `Node`, holding its identity for `loss_hold`; until then the send is
-watched, sent again and cancelled as usual.
+its nonce is mined, is charged to the relayer at its send's worst cost without
+its value, which a landed send to a vouched wallet cannot lose, and its request
+fails as `Node`; until then the send is watched, sent again and cancelled as
+usual.
 
 A batch's deadline must cover the inclusion window and be at most `max`:
 the latest block's time plus `inclusion_window`, `quote_validity`,
@@ -224,7 +239,7 @@ A refusal is `{"error": {"name", "message", "args"?, "contract"?}}`:
 | Status | Names |
 | ------ | ----- |
 | `400`  | `BadRequest`, `NoncanonicalData`, `RefundMissing`, `SignInMissing`, `OnboardingUnsponsored`, `RefundTooLow`, `GasLimitTooLow`, `GasLimitTooHigh`, `TooLarge`, `ValueTooHigh`, `UnknownWallet`, `UnsupportedRelease`, `Expired`, `DeadlineTooFar`, a reverting batch's decoded error (`Reverted` when unknown) |
-| `402`  | `DebtOwed`: repay `args.debt` first with a batch of refund calls only |
+| `402`  | `DebtOwed`: repay `args.debt` first, with a batch of refund calls only or a sign-in |
 | `403`  | `RepayFailed`: a repay of the identity failed; it is not sponsored |
 | `404`  | `UnknownRequest` |
 | `408`  | past `request_timeout` |

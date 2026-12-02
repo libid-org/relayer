@@ -56,16 +56,6 @@ use crate::{
 /// A call's extra gas for sending value (`CALL`'s value transfer).
 const CALL_VALUE: u64 = 9_000;
 
-/// The session rules' check of a below-quorum batch, which its draft's failing
-/// signature never reaches: this, and [`RULES_PER_CALL`] a call, before the run's
-/// margin. Measured on anvil at libID-contracts 392ace7, at its 25% margin: a refund's
-/// relay limit 41k over its draft's quote, a transfer and a refund's 83k.
-const RULES: u64 = 3_000;
-
-/// The session rules' check of each call of a below-quorum batch: its proof and its
-/// allowance's counter.
-const RULES_PER_CALL: u64 = 33_000;
-
 /// A batch to quote: its data carries a well-formed dummy signature for every signer.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,18 +97,8 @@ pub struct Quote {
 }
 
 impl Draft {
-    /// [`Self::quote_with`] an identity that owes nothing, with no surcharge.
-    pub async fn quote<P: Provider>(
-        &self,
-        provider: &P,
-        config: &Config,
-    ) -> Result<Quote, Refusal> {
-        self.quote_with(provider, config, |_| Ok(Terms::default()))
-            .await
-    }
-
     /// Quote this draft against `config` on the chain `provider` reads, and its
-    /// identity's `terms`.
+    /// identity's `terms`, which may refuse it as they refuse its relay.
     pub async fn quote_with<P: Provider>(
         &self,
         provider: &P,
@@ -188,6 +168,7 @@ impl Draft {
         let l1_fee_bound = l1.await?;
         let min_refund = gas::cost(gas_limit, max_fee_per_gas, l1_fee_bound);
         let terms = terms(identity).map_err(Refusal::Node)?;
+        terms.admit(kind)?;
         Ok(Quote {
             call_gas,
             gas_limit,
@@ -243,7 +224,7 @@ fn unmeasured(
     let transfers = refunds.clone().filter(|r| r.is_zero()).count() as u64 * CALL_VALUE;
     let rules = match authorization.calls.is_empty() {
         true => 0,
-        false => RULES + RULES_PER_CALL * call_gas.len() as u64,
+        false => costs.rules(call_gas.len() as u64),
     };
     costs.verify_tail()
         + rules

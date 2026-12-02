@@ -211,7 +211,10 @@ async fn refuses_before_sending() {
 
     let nonce = o.relayer_nonce().await;
     for (name, request, expected) in cases {
-        let refused = request.check(&o.relayer, &o.config()).await.err();
+        let refused = request
+            .check_with(&o.relayer, &o.config(), owing_nothing)
+            .await
+            .err();
         assert!(
             refused.as_ref().is_some_and(expected),
             "{name}: {refused:?}"
@@ -223,13 +226,19 @@ async fn refuses_before_sending() {
         create: large.create,
         data: large.data,
     };
-    let refused = draft.quote(&o.relayer, &o.config()).await.err();
+    let refused = draft
+        .quote_with(&o.relayer, &o.config(), owing_nothing)
+        .await
+        .err();
     assert!(refused.as_ref().is_some_and(too_large), "{refused:?}");
     assert!(
         o.owner.get_code_at(o.wallet).await.unwrap().is_empty(),
         "a wallet was created"
     );
-    let refused = below_bound.check(&o.relayer, &o.config()).await.err();
+    let refused = below_bound
+        .check_with(&o.relayer, &o.config(), owing_nothing)
+        .await
+        .err();
     let Some(Refusal::RefundTooLow { refund, required }) = refused else {
         panic!("{refused:?}")
     };
@@ -238,12 +247,18 @@ async fn refuses_before_sending() {
     let at_bound = o.request_for(&o.batch(o.repay(bound))).await;
     let at_window = o.request(sign_at(o.value, now, now + window));
     let far = o.request(sign_at(o.value, now, max + 1));
-    let refused = far.check(&o.relayer, &o.config()).await.err();
+    let refused = far
+        .check_with(&o.relayer, &o.config(), owing_nothing)
+        .await
+        .err();
     let too_far = matches!(refused, Some(Refusal::DeadlineTooFar { max: m }) if m == max);
     assert!(too_far, "{refused:?}");
     let at_max = o.request(sign_at(o.value, now, max));
     for request in [o.request(good.clone()), at_bound, at_window, at_max] {
-        request.check(&o.relayer, &o.config()).await.unwrap();
+        request
+            .check_with(&o.relayer, &o.config(), owing_nothing)
+            .await
+            .unwrap();
     }
     let op_stack = Config {
         l1_fee: L1Fee::OpStack,
@@ -253,7 +268,7 @@ async fn refuses_before_sending() {
     o.set_code(ORACLE, "670de0b6b3a76400005f5260205ff3").await;
     let refused = o
         .request(good.clone())
-        .check(&o.relayer, &op_stack)
+        .check_with(&o.relayer, &op_stack, owing_nothing)
         .await
         .err();
     let Some(Refusal::RefundTooLow { required, .. }) = refused else {
@@ -265,20 +280,24 @@ async fn refuses_before_sending() {
     let at_bound = U256::from(GAS_LIMIT) * U256::from(base) * m / U256::from(100);
     o.set_balance(o.relayer_address, o.value + at_bound).await;
     o.request(good.clone())
-        .check(&o.relayer, &o.config())
+        .check_with(&o.relayer, &o.config(), owing_nothing)
         .await
         .unwrap();
     // A node error that is not a revert is not reported as one.
     o.set_balance(o.relayer_address, U256::ZERO).await;
     let refused = o
         .request(good.clone())
-        .check(&o.relayer, &o.config())
+        .check_with(&o.relayer, &o.config(), owing_nothing)
         .await
         .err();
     assert!(matches!(refused, Some(Refusal::Node(_))), "{refused:?}");
     // The value but not the gas: only the priced call fails, and not as a revert.
     o.set_balance(o.relayer_address, o.value).await;
-    let refused = o.request(good).check(&o.relayer, &o.config()).await.err();
+    let refused = o
+        .request(good)
+        .check_with(&o.relayer, &o.config(), owing_nothing)
+        .await
+        .err();
     assert!(matches!(refused, Some(Refusal::Node(_))), "{refused:?}");
 }
 
@@ -288,7 +307,11 @@ async fn refuses_before_sending() {
 async fn an_empty_escrow_is_refused_as_nothing_held() {
     let o = Onboarding::new(false).await;
     let data = o.sign(&o.onboarding()).await;
-    let refused = o.request(data).check(&o.relayer, &o.config()).await.err();
+    let refused = o
+        .request(data)
+        .check_with(&o.relayer, &o.config(), owing_nothing)
+        .await
+        .err();
     let Some(Refusal::Reverted { error: Some(e), .. }) = refused else {
         panic!("{refused:?}")
     };

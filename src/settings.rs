@@ -255,6 +255,8 @@ impl Settings {
             (http.request_timeout.is_zero(), "[http] request_timeout"),
             (state.tick_timeout.is_zero(), "[state] tick_timeout"),
             (http.concurrency_limit == 0, "[http] concurrency_limit"),
+            (limits.session_gas_limit == 0, "[limits] session_gas_limit"),
+            (limits.repay_gas_limit == 0, "[limits] repay_gas_limit"),
         ];
         if let Some((_, name)) = zero.iter().find(|(zero, _)| *zero) {
             return Err(format!("{name} is 0: set it above 0").into());

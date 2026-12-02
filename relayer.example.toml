@@ -92,8 +92,9 @@ repay_gas_limit = 300000
 # refused. Only behind a proxy that appends it, such as an AWS ALB.
 # per_ip = true
 # per_ip_gas = "20M/1h,100M/24h"
-# Optional, "24h" by default, with per_ip: how long a batch that reverts or skips its
-# refund holds its client IP (ClientHeld) for identities that never repaid a batch.
+# Optional, "24h" by default, with per_ip: how long a batch that lands with no refund
+# in its block holds its client IP (ClientHeld) for identities that never repaid a
+# batch.
 loss_hold = "24h"
 # Optional, true by default except on chain 1: whether a batch that creates its
 # wallet is sponsored; else OnboardingUnsponsored. Never on chain 1.

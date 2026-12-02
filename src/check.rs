@@ -72,11 +72,8 @@ pub type Identity = (B256, B256);
 /// What the relayer pays for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// A batch that signs its wallet in; `onboarding` when the wallet has no code.
-    SignIn {
-        /// The batch creates its wallet.
-        onboarding: bool,
-    },
+    /// A batch that signs its wallet in.
+    SignIn,
     /// A batch of an existing wallet signed only by sessions live at its `at`.
     Session,
     /// A session batch of refund calls only.
@@ -84,9 +81,9 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Whether the batch may repay its identity's debt.
+    /// Whether the batch may repay its identity's debt: a repay batch or a sign-in.
     pub(crate) fn repays(self) -> bool {
-        matches!(self, Self::Repay | Self::SignIn { onboarding: true })
+        !matches!(self, Self::Session)
     }
 
     /// Whether its gas counts in its identity's windows.
@@ -97,7 +94,7 @@ impl Kind {
     /// The highest gas limit of its kind.
     pub(crate) fn max_gas(self, config: &Config) -> u64 {
         match self {
-            Self::SignIn { .. } => config.max_gas_limit,
+            Self::SignIn => config.max_gas_limit,
             Self::Session => config.session_gas_limit,
             Self::Repay => config.repay_gas_limit,
         }
@@ -249,7 +246,8 @@ pub enum Refusal {
         /// The request in flight.
         id: B256,
     },
-    /// The identity owes losses, and the batch is not one that repays them.
+    /// The identity owes losses, and the batch is not one that repays them: a repay
+    /// batch or a sign-in.
     DebtOwed {
         /// The identity's debt, in wei.
         debt: U256,
@@ -303,16 +301,6 @@ impl Refusal {
 }
 
 impl Request {
-    /// [`Self::check_with`] an identity that owes nothing, with no surcharge.
-    pub async fn check<P: Provider>(
-        &self,
-        provider: &P,
-        config: &Config,
-    ) -> Result<Checked, Refusal> {
-        self.check_with(provider, config, |_| Ok(Terms::default()))
-            .await
-    }
-
     /// Check this request against `config` on the chain `provider` reads, and its
     /// identity's `terms`, and set its gas limit from its simulation.
     pub async fn check_with<P: Provider>(
@@ -448,7 +436,7 @@ pub(crate) async fn kind<P: Provider>(
         Ok(()) if new && !config.sponsor_onboarding => {
             Err(Refusal::OnboardingUnsponsored)
         }
-        Ok(()) => Ok(Kind::SignIn { onboarding: new }),
+        Ok(()) => Ok(Kind::SignIn),
         Err(Refusal::SignInMissing) if !new => {
             let at = message.at.to::<u64>();
             if !live(provider, wallet, authorization, at).await? {
