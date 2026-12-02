@@ -237,7 +237,7 @@ const NODE_GAS: &str = "node-gas";
 const IP_GAS: &str = "ip-gas";
 
 /// The schema version, `PRAGMA user_version`, a database must have.
-const VERSION: i32 = 9;
+const VERSION: i32 = 10;
 
 /// The tables, created in a new database.
 const SCHEMA: &str = include_str!("schema.sql");
@@ -1237,7 +1237,7 @@ impl<P: Provider> Relayer<P> {
 
     /// Book `charge` as `id`'s in place of the one booked before: the [`Effect`] of
     /// the new less the old's on its identity and the ledger, its client's IP held
-    /// when it is unpaid, and the row's charge.
+    /// when it is unpaid and released when it is paid, and the row's charge.
     fn book(
         &self,
         db: &Connection,
@@ -1262,8 +1262,12 @@ impl<P: Provider> Relayer<P> {
         let (old, new) = (effect(old), effect(charge));
         let debt = book_node(db, &node, &old, &new)?;
         book_ledger(db, &old, &new, debt)?;
-        if let Some(client) = client.filter(|_| charge.is_some_and(|c| c.unpaid)) {
-            hold_client(db, id, &client, self.config.loss_hold)?;
+        match (client, charge) {
+            (Some(client), Some(c)) if c.unpaid => {
+                hold_client(db, id, &client, self.config.loss_hold)?;
+            }
+            (_, Some(_)) => unhold_client(db, id)?,
+            _ => {}
         }
         Ok(store_charge(db, id, charge)?)
     }
@@ -1339,12 +1343,12 @@ fn unheld(
     (platform, id_node): Identity,
     now: u64,
 ) -> Result<(), Refusal> {
-    let sql = "SELECT until FROM ip_holds WHERE client_key = ?1 AND until > ?2";
-    let held = db.query_row(sql, params![client, now], first::<u64>);
+    let sql = "SELECT max(until) FROM ip_holds WHERE client_key = ?1 AND until > ?2";
+    let held = db.query_row(sql, params![client, now], first::<Option<u64>>);
     let sql = "SELECT repays > 0 FROM nodes WHERE platform = ?1 AND id_node = ?2";
     let repaid = db.query_row(sql, [&platform[..], &id_node[..]], first::<bool>);
     let repaid = repaid.optional().map_err(node)?.unwrap_or(false);
-    match held.optional().map_err(node)?.filter(|_| !repaid) {
+    match held.map_err(node)?.filter(|_| !repaid) {
         Some(until) => Err(Refusal::ClientHeld { until }),
         None => Ok(()),
     }
@@ -1488,7 +1492,7 @@ fn book_ledger(
     Ok(())
 }
 
-/// Hold `client`'s IP until `loss_hold` past `id`'s first unpaid charge.
+/// Hold `client`'s IP, as `id`'s hold, until `loss_hold` past its first unpaid charge.
 fn hold_client(
     db: &Connection,
     id: B256,
@@ -1502,10 +1506,16 @@ fn hold_client(
         first,
     )?;
     db.execute(
-        "INSERT INTO ip_holds (client_key, until) VALUES (?1, ?2) \
-         ON CONFLICT (client_key) DO UPDATE SET until = max(until, excluded.until)",
-        params![client, until],
+        "INSERT INTO ip_holds (id, client_key, until) VALUES (?1, ?2, ?3) \
+         ON CONFLICT (id) DO UPDATE SET until = max(until, excluded.until)",
+        params![&id[..], client, until],
     )?;
+    Ok(())
+}
+
+/// Release `id`'s hold of its client's IP; its `held_until` stays for a rebook.
+fn unhold_client(db: &Connection, id: B256) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM ip_holds WHERE id = ?1", [&id[..]])?;
     Ok(())
 }
 

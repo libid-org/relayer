@@ -715,6 +715,35 @@ async fn a_rebooked_unpaid_batch_keeps_its_hold() {
     assert_eq!(held(), until, "the rebook extended the hold");
 }
 
+/// An unpaid batch a reorg re-books as paid releases its client's hold: a new
+/// identity from that IP is served.
+#[tokio::test]
+async fn a_batch_rebooked_paid_releases_its_hold() {
+    let (mut o, path) = (Onboarding::new(true).await, db("unhold"));
+    let config = Config {
+        per_ip: Some(relayer::config::PER_IP_GAS.parse().unwrap()),
+        ..o.config()
+    };
+    let s = Server::start(&o, config, &path, Duration::from_secs(3600)).await;
+    let a = Some("203.0.113.7");
+    let snapshot = o.owner.anvil_snapshot().await.unwrap();
+    let (code, accepted) = s.relay_from(&o.request_for(&o.onboarding()).await, a).await;
+    assert_eq!(code, 202, "{accepted}");
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    s.service.tick().await;
+    o.set_code(o.wallet, "60006000fd").await; // REVERT: mined, status 0
+    let done = s.settle(&o, &accepted["id"], "included").await;
+    assert_eq!(done["reverted"], true, "{done}");
+    assert!(o.owner.anvil_revert(snapshot).await.unwrap());
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let done = s.settle(&o, &accepted["id"], "included").await;
+    assert_eq!(done["reverted"], false, "{done}");
+    o.owner.anvil_set_auto_mine(true).await.unwrap();
+    o.other_identity(1).await;
+    let (code, served) = s.relay_from(&o.request_for(&o.onboarding()).await, a).await;
+    assert_eq!(code, 202, "held after a batch that repaid: {served}");
+}
+
 /// A browser's preflight of a relay is answered for any origin.
 #[tokio::test]
 async fn a_browser_preflight_is_allowed() {

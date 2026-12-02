@@ -168,8 +168,9 @@ over a full one a relay is `WindowFull` until it ends (`args.until`). With
 `X-Forwarded-For` entry, an IPv6 address keyed at its /48, or is refused as
 `BadRequest`; every batch counts in its client's windows, `per_ip_gas`, and
 one that does not repay holds its client for `loss_hold` from when it is first
-charged, a reorg that lands it again unpaid keeping that end, refusing
-identities that never repaid a batch as `ClientHeld` (`args.until`). Off, no
+charged, a reorg that lands it again unpaid keeping that end and one that
+re-books it paid releasing it, refusing identities that never repaid a batch
+as `ClientHeld` (`args.until`, the latest end of the client's holds). Off, no
 header is read and nothing is held per IP. A request that fails before its
 send takes its gas back out of the windows it counted in, so checking it again
 counts it once.

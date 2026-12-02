@@ -22,4 +22,6 @@ CREATE TABLE windows (client_key TEXT NOT NULL, dimension TEXT NOT NULL,
 CREATE TABLE counted (id BLOB NOT NULL, client_key TEXT NOT NULL, dimension TEXT NOT NULL,
     window_secs INTEGER NOT NULL, window_start INTEGER NOT NULL, units INTEGER NOT NULL);
 CREATE INDEX counted_id ON counted (id);
-CREATE TABLE ip_holds (client_key TEXT PRIMARY KEY, until INTEGER NOT NULL);
+CREATE TABLE ip_holds (id BLOB PRIMARY KEY, client_key TEXT NOT NULL,
+    until INTEGER NOT NULL);
+CREATE INDEX ip_holds_client ON ip_holds (client_key);
