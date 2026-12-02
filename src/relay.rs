@@ -158,7 +158,7 @@ impl Charge {
     }
 
     /// A charge the relayer bears, a cancel's: the ledger's spent alone.
-    fn relayers(spent: U256) -> Self {
+    fn own(spent: U256) -> Self {
         Self {
             spent,
             ..Self::default()
@@ -170,7 +170,7 @@ impl Charge {
     fn unattributed(spent: U256) -> Self {
         Self {
             unattributed: true,
-            ..Self::relayers(spent)
+            ..Self::own(spent)
         }
     }
 
@@ -241,6 +241,9 @@ const VERSION: i32 = 9;
 
 /// The tables, created in a new database.
 const SCHEMA: &str = include_str!("schema.sql");
+
+/// An included row whose charge is not yet booked.
+const UNCHARGED: &str = "status = 'included' AND loss IS NULL";
 
 /// A row in flight at the key's mined count `?1`: sent, or ended at a nonce the count
 /// no longer covers.
@@ -491,10 +494,6 @@ impl<P: Provider> Relayer<P> {
         deadline: u64,
         client: Option<ClientKey>,
     ) -> Result<(B256, String), Refusal> {
-        let tx = serde_json::to_string(&checked.tx).map_err(node)?;
-        let (net, l1) = (checked.net, checked.l1_fee_bound);
-        let (net, l1) = (net.to_be_bytes::<32>(), l1.to_be_bytes::<32>());
-        let (platform, id_node) = checked.identity;
         let mut db = self.db();
         let db = db.transaction().map_err(node)?;
         if let Some(stored) = admit(&db, id, checked.identity)? {
@@ -510,47 +509,21 @@ impl<P: Provider> Relayer<P> {
             .map_err(node)?;
         let client = client.map(|c| c.to_string());
         if let Some(client) = &client {
-            let sql = "SELECT until FROM ip_holds WHERE client_key = ?1 AND until > ?2";
-            let held = db.query_row(sql, params![client, now], first::<u64>);
-            let sql = "SELECT repays > 0 FROM nodes WHERE platform = ?1 AND id_node = ?2";
-            let repaid = db.query_row(sql, [&platform[..], &id_node[..]], first::<bool>);
-            let repaid = repaid.optional().map_err(node)?.unwrap_or(false);
-            if let Some(until) = held.optional().map_err(node)?.filter(|_| !repaid) {
-                return Err(Refusal::ClientHeld { until });
-            }
+            unheld(&db, client, checked.identity, now)?;
         }
         let gas = checked.tx.gas.unwrap_or_default();
         // Counts of an earlier attempt of the same id stay spent.
         let forget = "DELETE FROM counted WHERE id = ?1";
         db.execute(forget, [&id[..]]).map_err(node)?;
         if checked.kind.windowed() {
+            let (platform, id_node) = checked.identity;
             let key = format!("{platform}:{id_node}");
             count(&db, id, (&key, NODE_GAS), &self.config.per_node, gas, now)?;
         }
         if let (Some(key), Some(limits)) = (&client, &self.config.per_ip) {
             count(&db, id, (key, IP_GAS), limits, gas, now)?;
         }
-        let row = params![
-            &platform[..],
-            &id_node[..],
-            &id[..],
-            &wallet[..],
-            tx,
-            net,
-            l1,
-            deadline,
-            checked.owed.to_be_bytes::<32>(),
-            checked.surcharge.to_be_bytes::<32>(),
-            !checked.owed.is_zero(),
-            client
-        ];
-        db.execute(
-            "INSERT OR REPLACE INTO identities (platform, id_node, id, wallet, tx, net, l1, \
-             deadline, owed, surcharge, repay, client_key, status) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'queued')",
-            row,
-        )
-        .map_err(node)?;
+        insert(&db, id, wallet, checked, deadline, client).map_err(node)?;
         db.commit().map_err(node)?;
         Ok((id, "queued".into()))
     }
@@ -680,11 +653,10 @@ impl<P: Provider> Relayer<P> {
         Ok(self.db().query_row(&sql, [], row).optional()?)
     }
 
-    /// The included requests whose loss is not yet charged: id, `R - value`.
+    /// The [`UNCHARGED`] requests: id, `R - value`.
     fn uncharged(&self) -> Result<Vec<(B256, U256)>, Error> {
-        let sql =
-            "SELECT id, net FROM identities WHERE status = 'included' AND loss IS NULL";
-        rows(&self.db(), sql, [], |r| Ok((b256(r, 0)?, u256(r, 1)?)))
+        let sql = format!("SELECT id, net FROM identities WHERE {UNCHARGED}");
+        rows(&self.db(), &sql, [], |r| Ok((b256(r, 0)?, u256(r, 1)?)))
     }
 
     /// Drop what is done: a charged row `receipt_lag_blocks` after its block, a failed
@@ -782,7 +754,7 @@ impl<P: Provider> Relayer<P> {
     /// balances are unread, until `receipt_lag_blocks` past its block, then its gas and
     /// L1 fee, unattributed. A cancel is the relayer's own; a send not refunded is
     /// unpaid.
-    async fn loss(
+    async fn charge(
         &self,
         cancel: bool,
         send: &[u8],
@@ -793,7 +765,7 @@ impl<P: Provider> Relayer<P> {
         let gas = U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price);
         let cost = gas + l1_fee(receipt).map_err(unreadable)?;
         if cancel {
-            return Ok(Some(Charge::relayers(cost)));
+            return Ok(Some(Charge::own(cost)));
         }
         let value = match receipt.status() {
             true => TxEnvelope::decode_2718(&mut &send[..])
@@ -832,8 +804,8 @@ impl<P: Provider> Relayer<P> {
         Ok((balance(parent).await?, balance(hash).await?))
     }
 
-    /// Record `id`'s receipt from any of its transactions with its loss, unless charged
-    /// at its block already. False with none.
+    /// Record `id`'s receipt from any of its transactions with its charge, unless
+    /// charged at its block already. False with none.
     async fn resolve(&self, id: B256, net: U256, head: &Head) -> Result<bool, Error> {
         let Some(sent) = self.sent(id)? else {
             return Ok(false);
@@ -862,8 +834,8 @@ impl<P: Provider> Relayer<P> {
             }
             let cancel = i > 0;
             let status = if cancel { "cancelled" } else { "included" };
-            let loss = self.loss(cancel, &sent.send, &receipt, net, head).await?;
-            self.set_status(id, status, Some((&receipt, loss)), None)?;
+            let charge = self.charge(cancel, &sent.send, &receipt, net, head).await?;
+            self.set_status(id, status, Some((&receipt, charge)), None)?;
             return Ok(true);
         }
         Ok(false)
@@ -1354,6 +1326,58 @@ pub(crate) fn debt(db: &Connection) -> Result<U256, Error> {
     Ok(db.query_row("SELECT debt FROM ledger", [], |r| u256(r, 0))?)
 }
 
+/// `ClientHeld` while `client`'s IP is held, unless `identity` ever repaid.
+#[allow(clippy::result_large_err)] // the `Refusal` that `relay` returns
+fn unheld(
+    db: &Connection,
+    client: &str,
+    (platform, id_node): Identity,
+    now: u64,
+) -> Result<(), Refusal> {
+    let sql = "SELECT until FROM ip_holds WHERE client_key = ?1 AND until > ?2";
+    let held = db.query_row(sql, params![client, now], first::<u64>);
+    let sql = "SELECT repays > 0 FROM nodes WHERE platform = ?1 AND id_node = ?2";
+    let repaid = db.query_row(sql, [&platform[..], &id_node[..]], first::<bool>);
+    let repaid = repaid.optional().map_err(node)?.unwrap_or(false);
+    match held.optional().map_err(node)?.filter(|_| !repaid) {
+        Some(until) => Err(Refusal::ClientHeld { until }),
+        None => Ok(()),
+    }
+}
+
+/// Store `checked` as `id`, queued in its identity's row, in place of a failed one.
+fn insert(
+    db: &Connection,
+    id: B256,
+    wallet: Address,
+    checked: &Checked,
+    deadline: u64,
+    client: Option<String>,
+) -> Result<(), Error> {
+    let (platform, id_node) = checked.identity;
+    let row = params![
+        &platform[..],
+        &id_node[..],
+        &id[..],
+        &wallet[..],
+        serde_json::to_string(&checked.tx)?,
+        word(checked.net),
+        word(checked.l1_fee_bound),
+        deadline,
+        word(checked.owed),
+        word(checked.surcharge),
+        !checked.owed.is_zero(),
+        client
+    ];
+    db.execute(
+        "INSERT OR REPLACE INTO identities (platform, id_node, id, wallet, tx, net, l1, \
+         deadline, owed, surcharge, repay, client_key, status) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'queued')",
+        row,
+    )?;
+    Ok(())
+}
+
 /// Count `gas` of request `id` in each of `key`'s `dimension` windows `now` falls in,
 /// unless one has no room for it: `WindowFull` until that window ends.
 #[allow(clippy::result_large_err)] // the `Refusal` that `relay` returns
@@ -1500,14 +1524,13 @@ fn store(db: &Connection, id: B256, charge: Option<Charge>) -> Result<(), Error>
 }
 
 /// The rows by status, an included one whose batch reverted as `reverted`; and the
-/// included rows whose loss is not yet charged.
+/// [`UNCHARGED`] rows.
 pub(crate) fn counts(db: &Connection) -> Result<(BTreeMap<String, u64>, u64), Error> {
     let sql = "SELECT CASE WHEN reverted THEN 'reverted' ELSE status END, count(*) \
                FROM identities GROUP BY 1";
     let statuses = rows(db, sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let sql =
-        "SELECT count(*) FROM identities WHERE status = 'included' AND loss IS NULL";
-    let pending = db.query_row(sql, [], first)?;
+    let sql = format!("SELECT count(*) FROM identities WHERE {UNCHARGED}");
+    let pending = db.query_row(&sql, [], first)?;
     Ok((statuses.into_iter().collect(), pending))
 }
 
@@ -1620,8 +1643,9 @@ fn words(message: &str) -> Vec<String> {
 }
 
 /// A node's answer that names a refusal of its pool, in whole words: [`FOR_GOOD`],
-/// [`FOR_NOW`], "under priced" (`UnderPriced`), or a pool that "is full". Not "nonce too low", which a gateway that
-/// sends again answers for a send it landed, nor a rate limit.
+/// [`FOR_NOW`], "under priced" (`UnderPriced`), or a pool that "is full". Not "nonce
+/// too low", which a gateway that sends again answers for a send it landed, nor a rate
+/// limit.
 fn pool_refused(message: &str) -> bool {
     let words = words(message);
     let named = |w: &String| FOR_GOOD.contains(&&w[..]) || FOR_NOW.contains(&&w[..]);
