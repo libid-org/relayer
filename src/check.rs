@@ -84,9 +84,9 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Whether the batch may repay its identity's debt.
+    /// Whether the batch may repay its identity's debt: a repay batch or a sign-in.
     pub(crate) fn repays(self) -> bool {
-        matches!(self, Self::Repay | Self::SignIn { onboarding: true })
+        !matches!(self, Self::Session)
     }
 
     /// Whether its gas counts in its identity's windows.
@@ -249,7 +249,8 @@ pub enum Refusal {
         /// The request in flight.
         id: B256,
     },
-    /// The identity owes losses, and the batch is not one that repays them.
+    /// The identity owes losses, and the batch is not one that repays them: a repay
+    /// batch or a sign-in.
     DebtOwed {
         /// The identity's debt, in wei.
         debt: U256,

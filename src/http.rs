@@ -465,7 +465,7 @@ fn described(refusal: &Refusal) -> (C, Value) {
         IdentityBusy { .. } => (C::CONFLICT, "a batch of the identity is in flight"),
         DebtOwed { .. } => (
             C::PAYMENT_REQUIRED,
-            "repay `debt` first with a batch of refund calls only",
+            "repay `debt` first: a batch of refund calls only, or a sign-in",
         ),
         RepayFailed => (
             C::FORBIDDEN,

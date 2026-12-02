@@ -490,8 +490,8 @@ async fn a_half_sent_request_holds_no_shutdown() {
 
 /// A loss is its identity's debt. With no wallet yet, its quote names the debt and a
 /// surcharge while the ledger is short, and its next onboarding, its refund covering
-/// both, repays it; the ledger counts what each send spent and was repaid. An identity
-/// with a wallet and a debt is `DebtOwed` for a sign-in.
+/// both, repays it; the ledger counts what each send spent and was repaid. With a
+/// wallet, a sign-in repays it: `RefundTooLow` unless its refund covers the debt.
 #[tokio::test]
 async fn a_loss_is_owed_until_an_onboarding_repays_it() {
     let (o, path) = (Onboarding::new(true).await, db("debt"));
@@ -548,12 +548,39 @@ async fn a_loss_is_owed_until_an_onboarding_repays_it() {
         (U256::ZERO, spent, o.refund() - o.value)
     );
     s.past_lag(&o).await;
-    owe(&path, (o.create.platform_id, o.create.id_node), first);
-    let login = o.login(&key_of(&PrivateKeySigner::random()), 2);
-    let signing_in = o.request_for(&[login, o.repay(o.refund())]).await;
-    let (code, owed) = s.relay(&signing_in).await;
-    assert_eq!((code, name(&owed)), (402, "DebtOwed"), "{owed}");
-    assert_eq!(owed["error"]["args"]["debt"], first.to_string());
+    // A refund that pays a new device's sign-in, short of the debt beside it.
+    let (pays, debt) = (
+        o.value + U256::from(CLAIMED / 100),
+        U256::from(CLAIMED / 100),
+    );
+    owe(&path, (o.create.platform_id, o.create.id_node), debt);
+    let signing_in = async |n, refund| {
+        let k = PrivateKeySigner::random();
+        let calls = vec![o.login(&key_of(&k), n), o.repay(refund)];
+        let b = Batch(calls, o.value, vec![&k], None);
+        let draft = relayer::quote::Draft {
+            wallet: o.wallet,
+            create: None,
+            data: o.authorize(&b, None).await,
+        };
+        let config = o.config();
+        let q = draft.quote_with(&o.relayer, &config, owing_nothing);
+        let q = q.await.unwrap();
+        let data = o.authorize(&b, Some(&q.call_gas)).await;
+        o.request_at(&data, q.gas_limit).await
+    };
+    let (code, low) = s.relay(&signing_in(2, pays).await).await;
+    assert_eq!((code, name(&low)), (400, "RefundTooLow"), "{low}");
+    assert!(
+        wei(&low["error"]["args"], "required") > o.value + debt,
+        "{low}"
+    );
+    let (code, accepted) = s.relay(&signing_in(3, pays + debt).await).await;
+    assert_eq!(code, 202, "{accepted}");
+    let done = s.settle(&o, &accepted["id"], "included").await;
+    assert_eq!(done["reverted"], false, "{done}");
+    let debt = relayer::stats::stats(&path).unwrap().debt;
+    assert_eq!(debt, U256::ZERO, "the sign-in left a debt");
 }
 
 /// A repay that does not repay, here an onboarding of an identity with a debt that

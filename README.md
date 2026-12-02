@@ -48,9 +48,11 @@ failed one an hour after it failed.
   from the debt, the ledger, and whether the identity repaid or failed a repay.
 - Quoted or relayed, an identity with a debt is `DebtOwed` (`args.debt`) for
   any batch but a repay batch: a session batch of refund calls only, at most
-  `repay_gas_limit` (`/v1/config`'s `repayGasLimit`), or, with no wallet
-  yet, an onboarding. Its refund must cover its gas, the debt and the
-  surcharge. A repay that runs without repaying, reverted or its refund
+  `repay_gas_limit` (`/v1/config`'s `repayGasLimit`), or a sign-in, an
+  onboarding or a login of an existing wallet. A sign-in is the way out for
+  an identity with no live session, and on chain 1, where onboarding is
+  unsponsored, a login is the only one. Its refund must cover its gas, the
+  debt and the surcharge, or it is `RefundTooLow`. A repay that runs without repaying, reverted or its refund
   skipped with no refund in its block, ends the identity's sponsorship: `RepayFailed`. A cancel, a
   charge the relayer cannot attribute, or a failure before broadcast, does
   not.
@@ -232,7 +234,7 @@ A refusal is `{"error": {"name", "message", "args"?, "contract"?}}`:
 | Status | Names |
 | ------ | ----- |
 | `400`  | `BadRequest`, `NoncanonicalData`, `RefundMissing`, `SignInMissing`, `OnboardingUnsponsored`, `RefundTooLow`, `GasLimitTooLow`, `GasLimitTooHigh`, `TooLarge`, `ValueTooHigh`, `UnknownWallet`, `UnsupportedRelease`, `Expired`, `DeadlineTooFar`, a reverting batch's decoded error (`Reverted` when unknown) |
-| `402`  | `DebtOwed`: repay `args.debt` first with a batch of refund calls only |
+| `402`  | `DebtOwed`: repay `args.debt` first, with a batch of refund calls only or a sign-in |
 | `403`  | `RepayFailed`: a repay of the identity failed; it is not sponsored |
 | `404`  | `UnknownRequest` |
 | `408`  | past `request_timeout` |
