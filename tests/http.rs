@@ -637,6 +637,37 @@ async fn a_failed_repay_rebooked_as_refunded_is_sponsored_again() {
     assert_eq!(code, 202, "{served}");
 }
 
+/// A repay that landed refunded and that a reorg re-books as unpaid owes its debt
+/// again with its send's cost, and counts no repay.
+#[tokio::test]
+async fn a_repay_rebooked_as_unpaid_owes_its_debt_again() {
+    let (o, path) = (Onboarding::new(true).await, db("repay-unbooked"));
+    let s = Server::start(&o, o.config(), &path, Duration::from_secs(3600)).await;
+    let ledger = rusqlite::Connection::open(&path).unwrap();
+    let repays = || {
+        let sql = "SELECT repays FROM nodes";
+        ledger.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    let first = s.unrefunded(&o, "60006000fd").await;
+    s.past_lag(&o).await;
+    o.set_code(o.wallet, "").await;
+    let snapshot = o.owner.anvil_snapshot().await.unwrap();
+    let (code, accepted) = s.relay(&o.request_for(&o.onboarding()).await).await;
+    assert_eq!(code, 202, "{accepted}");
+    let done = s.settle(&o, &accepted["id"], "included").await;
+    assert_eq!(done["reverted"], false, "{done}");
+    assert_eq!((stats(&path).unwrap().debt, repays()), (U256::ZERO, 1));
+    assert!(o.owner.anvil_revert(snapshot).await.unwrap());
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    s.service.tick().await;
+    o.set_code(o.wallet, "60006000fd").await; // REVERT: mined, status 0
+    let done = s.settle(&o, &accepted["id"], "included").await;
+    assert_eq!(done["reverted"], true, "{done}");
+    let owing = first + cost(&o, &done).await;
+    assert_eq!((stats(&path).unwrap().debt, repays()), (owing, 0));
+    assert_eq!(debts(&path), owing, "the total drifted from the debts");
+}
+
 /// With per-IP limits on, a relay names its client in `X-Forwarded-For` or is
 /// refused. A batch that does not repay holds its client's IP: identities that never
 /// repaid are `ClientHeld` from it, while other IPs, and an identity that repaid, are
@@ -1022,4 +1053,57 @@ async fn a_failed_request_queued_again_counts_its_gas_once() {
     o.set_balance(o.relayer_address, funded).await;
     assert_eq!(s.relay_from(&request, a).await.0, 202);
     assert_eq!(units(), once, "counted twice");
+}
+
+/// A request charged at its worst, its receipt unparsed, then queued again from
+/// another client and failed unsent, leaves its first attempt's gas in its first
+/// client's windows.
+#[tokio::test]
+async fn a_retry_failed_unsent_keeps_the_first_attempts_gas_counted() {
+    let (o, path) = (Onboarding::new(true).await, db("forget"));
+    let config = Config {
+        per_ip: Some(relayer::config::PER_IP_GAS.parse().unwrap()),
+        ..o.config()
+    };
+    let s = Server::start(&o, config, &path, Duration::from_secs(3600)).await;
+    let ledger = rusqlite::Connection::open(&path).unwrap();
+    let windows = || {
+        let sql = "SELECT client_key, window_secs, units FROM windows \
+                   WHERE dimension = 'ip-gas' ORDER BY client_key, window_secs";
+        let mut rows = ledger.prepare(sql).unwrap();
+        let rows = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
+        rows.unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<(String, u64, u64)>>()
+    };
+    let request = o.request_for(&o.onboarding()).await;
+    let (code, accepted) = s.relay_from(&request, Some("203.0.113.7")).await;
+    assert_eq!(code, 202, "{accepted}");
+    let first = windows();
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    s.service.tick().await;
+    o.set_code(o.wallet, "60006000fd").await; // REVERT: mined, status 0
+    o.owner.evm_mine(None).await.unwrap();
+    o.owner.anvil_set_auto_mine(true).await.unwrap();
+    let garble = "UPDATE identities SET send = x'00'";
+    ledger.execute(garble, []).unwrap();
+    for _ in 0..o.config().node_error_ticks {
+        s.service.tick().await;
+    }
+    let status = format!("/v1/relay/{}", accepted["id"].as_str().unwrap());
+    let (_, worst) = s.call(&status, None).await;
+    assert_eq!(worst["error"]["name"], "Node", "{worst}");
+    o.set_code(o.wallet, "").await;
+    let (code, again) = s.relay_from(&request, Some("198.51.100.4")).await;
+    assert_eq!(code, 202, "{again}");
+    o.set_balance(o.relayer_address, U256::ONE).await;
+    s.service.tick().await;
+    let (_, failed) = s.call(&status, None).await;
+    assert_eq!(failed["error"]["name"], "RelayerUnderfunded", "{failed}");
+    let kept = windows().into_iter().filter(|w| first.contains(w));
+    assert_eq!(
+        kept.collect::<Vec<_>>(),
+        first,
+        "the first attempt's gas released"
+    );
 }
