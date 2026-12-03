@@ -641,6 +641,31 @@ async fn a_lost_send_that_no_longer_runs_is_cancelled_at_once() {
     o.settle(&r, id, |s| matches!(s, Status::Cancelled)).await;
 }
 
+/// A landed cancel whose balances are unread is pending, then charged once they read.
+#[tokio::test]
+async fn a_cancel_is_pending_until_its_balances_are_read() {
+    let (o, path) = (Onboarding::new(true).await, db("blind-cancel"));
+    let (r, mode) = o.armable(&path).await;
+    let pending = || relayer::stats::stats(&path).unwrap().pending;
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let id = o.queue(&r).await;
+    r.tick().await.unwrap();
+    let sent = r.status(id).await.unwrap().tx_hashes[0];
+    o.owner.anvil_drop_transaction(sent).await.unwrap();
+    o.set_code(o.stack.factory, "5f5ffd").await; // the factory now reverts
+    o.owner.evm_mine(None).await.unwrap();
+    r.tick().await.unwrap(); // its cancel, broadcast unarmed
+    mode.store(BLIND, Ordering::Relaxed);
+    let report = o.settle(&r, id, |s| matches!(s, Status::Cancelled)).await;
+    r.tick().await.unwrap();
+    assert_eq!(pending(), 1, "charged before read");
+    mode.store(0, Ordering::Relaxed);
+    r.tick().await.unwrap();
+    assert_eq!(pending(), 0, "uncharged");
+    let cancel = gas_cost(&o.receipt(report.tx_hashes[1]).await);
+    assert_eq!(relayer::stats::stats(&path).unwrap().spent, cancel);
+}
+
 /// The original wins the nonce over its cancel: resolved from its receipt, no pause.
 #[tokio::test]
 async fn the_original_landing_before_its_cancel_resolves_from_its_receipt() {

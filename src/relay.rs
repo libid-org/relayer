@@ -157,7 +157,7 @@ impl Charge {
         }
     }
 
-    /// A charge the relayer bears, a cancel's: the ledger's spent alone.
+    /// A charge the relayer bears, an unrefunded cancel's: the ledger's spent alone.
     fn borne(spent: U256) -> Self {
         Self {
             spent,
