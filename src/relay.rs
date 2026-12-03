@@ -157,7 +157,8 @@ impl Charge {
         }
     }
 
-    /// A charge the relayer bears, an unrefunded cancel's: the ledger's spent alone.
+    /// A charge the relayer bears, an unrefunded or unread cancel's: the ledger's spent
+    /// alone.
     fn borne(spent: U256) -> Self {
         Self {
             spent,
@@ -756,8 +757,8 @@ impl<P: Provider> Relayer<P> {
     /// value it fronted refunded when the key's balance from the send's pinned block to
     /// the receipt's rose by at least that less `cost`, whoever's copy of the batch
     /// paid it. `None` while the balances are unread, until `receipt_lag_blocks` past
-    /// its block, then its gas and L1 fee, unattributed. A cancel not refunded is the
-    /// relayer's own; a send not refunded is unpaid.
+    /// its block, then its gas and L1 fee, unattributed for a send and borne for a
+    /// cancel. A cancel not refunded is the relayer's own; a send not refunded is unpaid.
     async fn charge(
         &self,
         cancel: bool,
@@ -788,7 +789,10 @@ impl<P: Provider> Relayer<P> {
             Err(e) => {
                 let hash = receipt.transaction_hash;
                 tracing::warn!("{hash} charged to the relayer: {e}");
-                Some(Charge::unattributed(cost))
+                Some(match cancel {
+                    true => Charge::borne(cost),
+                    false => Charge::unattributed(cost),
+                })
             }
         })
     }

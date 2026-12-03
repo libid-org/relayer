@@ -48,10 +48,11 @@ failed one an hour after it failed.
   repaid, adds to the identity's debt; a landed refund clears the debt it was
   admitted to repay. A cancel with no refund in that span, the relayer's own
   send priced out of its window, adds to `spent` alone: the relayer's loss,
-  which the surcharge spreads. So does a charge the relayer cannot
-  attribute, its balances unread `receipt_lag_blocks` after its receipt or its
-  receipt unparsed, which also clears the debt its batch was admitted to
-  repay: the doubt goes to the identity. A charge a
+  which the surcharge spreads, also when its balances stay unread
+  `receipt_lag_blocks` after its receipt. So does a send's charge the relayer
+  cannot attribute, its balances unread that long or its receipt unparsed,
+  which also clears the debt its batch was admitted to repay: the doubt goes
+  to the identity. A charge a
   reorg replaces is subtracted first, from the debt, the ledger, and whether
   the identity repaid or failed a repay.
 - Quoted or relayed, an identity with a debt is `DebtOwed` (`args.debt`) for

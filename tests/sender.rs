@@ -666,6 +666,42 @@ async fn a_cancel_is_pending_until_its_balances_are_read() {
     assert_eq!(relayer::stats::stats(&path).unwrap().spent, cancel);
 }
 
+/// A landed cancel whose balances stay unread past `receipt_lag_blocks` is the
+/// relayer's: the debt its row was admitted to repay stays, and it is no failed repay.
+#[tokio::test]
+async fn a_cancel_unread_past_the_lag_keeps_its_debt() {
+    let (o, path) = (Onboarding::new(true).await, db("blind-cancel-lag"));
+    let (r, mode) = o.armable(&path).await;
+    let owed = U256::from(1_000_000_000u64);
+    owe(&path, o.identity(), owed);
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let id = o.queue(&r).await;
+    r.tick().await.unwrap();
+    let sent = r.status(id).await.unwrap().tx_hashes[0];
+    o.owner.anvil_drop_transaction(sent).await.unwrap();
+    o.set_code(o.stack.factory, "5f5ffd").await; // the factory now reverts
+    o.owner.evm_mine(None).await.unwrap();
+    r.tick().await.unwrap(); // its cancel
+    mode.store(BLIND, Ordering::Relaxed);
+    let report = o.settle(&r, id, |s| matches!(s, Status::Cancelled)).await;
+    let lag = o.config().receipt_lag_blocks;
+    o.owner.anvil_mine(Some(lag), None).await.unwrap();
+    r.tick().await.unwrap();
+    mode.store(0, Ordering::Relaxed);
+    let cancel = gas_cost(&o.receipt(report.tx_hashes[1]).await);
+    let stats = relayer::stats::stats(&path).unwrap();
+    assert_eq!(
+        (stats.debt, stats.spent, stats.repaid, stats.pending),
+        (owed, cancel, U256::ZERO, 0),
+        "not borne"
+    );
+    assert_eq!(
+        failed_repays(&path),
+        0,
+        "a cancel counted as a failed repay"
+    );
+}
+
 /// The original wins the nonce over its cancel: resolved from its receipt, no pause.
 #[tokio::test]
 async fn the_original_landing_before_its_cancel_resolves_from_its_receipt() {
