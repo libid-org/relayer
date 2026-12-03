@@ -38,16 +38,20 @@ failed one an hour after it failed.
 - Each charge is booked, in the transaction that stores it, in a one-row
   ledger and in the identity's debt. The ledger's `spent` adds the send's gas
   and L1 fee, plus its value when its refund was skipped; its `repaid` adds
-  `R - value` when the key's balance over the send's block shows the refund
-  landed, so it counts the surplus of every landed batch. A send that
-  reverted because a copy of its batch landed first in that block is
-  refunded too, and adds R: its send fronted no value. A loss, what was spent beyond what was repaid, adds to the
-  identity's debt; a landed refund clears the debt it was admitted to repay.
-  A cancel, the relayer's own send priced out of its window, adds to `spent`
-  alone: the relayer's loss, which the surcharge spreads. So does a charge
-  the relayer cannot attribute, its balances unread `receipt_lag_blocks`
-  after its receipt or its receipt unparsed, which also clears the debt its
-  batch was admitted to repay: the doubt goes to the identity. A charge a
+  `R - value` when the key's balance, from the block the send was pinned at to
+  its receipt's block, shows the refund landed, so it counts the surplus of
+  every landed batch. One send is in flight per key, so that rise is the
+  batch's; a transfer to the key from anyone else in that span counts as its
+  refund too, and its sender has paid the debt. A send that reverted, or was
+  cancelled, because a copy of its batch landed first is refunded too, and
+  adds R: its send fronted no value. A loss, what was spent beyond what was
+  repaid, adds to the identity's debt; a landed refund clears the debt it was
+  admitted to repay. A cancel with no refund in that span, the relayer's own
+  send priced out of its window, adds to `spent` alone: the relayer's loss,
+  which the surcharge spreads. So does a charge the relayer cannot
+  attribute, its balances unread `receipt_lag_blocks` after its receipt or its
+  receipt unparsed, which also clears the debt its batch was admitted to
+  repay: the doubt goes to the identity. A charge a
   reorg replaces is subtracted first, from the debt, the ledger, and whether
   the identity repaid or failed a repay.
 - Quoted or relayed, an identity with a debt is `DebtOwed` (`args.debt`) for
@@ -57,9 +61,9 @@ failed one an hour after it failed.
   session repays with a sign-in; on chain 1, where onboarding is
   unsponsored, with a login. Its refund must cover its gas, the debt and the
   surcharge, or it is `RefundTooLow`. A repay that runs without repaying,
-  reverted or its refund skipped with no refund in its block, ends the
-  identity's sponsorship: `RepayFailed`. A cancel, a charge the relayer
-  cannot attribute, or a failure before broadcast, does not.
+  reverted or its refund skipped with no refund since its send was pinned,
+  ends the identity's sponsorship: `RepayFailed`. A cancel, a charge the
+  relayer cannot attribute, or a failure before broadcast, does not.
 - While the ledger's `spent` is above its `repaid`, quotes and checks add a
   surcharge of `fee_percent` of the price.
 - Under `min_balance` sending pauses until the key is funded.
@@ -315,11 +319,9 @@ before requests in flight finish.
 - A reorg deeper than `receipt_lag_blocks` that removes a paid send after its
   row is dropped leaves the key's nonce behind the ledger with nothing to send
   again: sending waits for that nonce, and start refuses with nonce drift.
-- A stranger's copy of a batch that lands in an earlier block than the
-  relayer's cancel is booked as the cancel alone: the relayer's loss, the
-  identity's debt kept. The wallet's consumed nonce cannot attribute the
-  batch, as another batch or operation of the wallet can consume it, and
-  execution emits no event that names the batch.
+- A reorg that removes the block a send was pinned at leaves its refund
+  unread: its charge is the relayer's, unattributed, `receipt_lag_blocks`
+  after its receipt.
 
 ## Build
 

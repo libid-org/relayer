@@ -31,7 +31,7 @@ use crate::relay::{
 pub struct Stats {
     /// Rows by status; an included one whose batch reverted counts as `reverted`.
     pub requests: BTreeMap<String, u64>,
-    /// Included rows whose loss is not yet charged.
+    /// Landed rows whose loss is not yet charged.
     pub pending: u64,
     /// The identities' losses not yet repaid, in wei.
     pub debt: U256,

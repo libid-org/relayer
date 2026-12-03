@@ -863,6 +863,95 @@ async fn a_batch_a_stranger_lands_first_holds_no_client_ip() {
     assert_eq!(code, 202, "held after a batch that repaid: {served}");
 }
 
+impl Server {
+    /// `request` relayed and its send broadcast, then dropped from the pool; a
+    /// stranger's copy of the same signed batch lands alone in the next block and pays
+    /// the relayer its refund. The id, the send's signed bytes and the copy's block.
+    async fn copied_earlier(
+        &self,
+        o: &Onboarding,
+        request: &Request,
+    ) -> (Value, Bytes, u64) {
+        let (code, accepted) = self.relay(request).await;
+        assert_eq!(code, 202, "{accepted}");
+        o.owner.anvil_set_auto_mine(false).await.unwrap();
+        self.service.tick().await;
+        let path = format!("/v1/relay/{}", accepted["id"].as_str().unwrap());
+        let (_, sent) = self.call(&path, None).await;
+        let hash: B256 = sent["txHashes"][0].as_str().unwrap().parse().unwrap();
+        let raw = o.owner.get_raw_transaction_by_hash(hash).await.unwrap();
+        o.owner.anvil_drop_transaction(hash).await.unwrap();
+        let stranger = o.owner.get_accounts().await.unwrap()[0];
+        let copy = o.outer(&request.data, o.value).await.with_from(stranger);
+        let copy = *o.owner.send_transaction(copy).await.unwrap().tx_hash();
+        o.owner.evm_mine(None).await.unwrap();
+        let landed = o
+            .owner
+            .get_transaction_receipt(copy)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(landed.status(), "the copy reverted");
+        (accepted, raw.unwrap(), landed.block_number.unwrap())
+    }
+}
+
+/// A repay a stranger lands a block before the relayer's send, which then reverts with
+/// no refund in its own block, is paid: its refund since the send's pinned block
+/// counts. The debt is cleared, and the ledger's `repaid` counts R.
+#[tokio::test]
+async fn a_repay_a_stranger_lands_a_block_ahead_is_paid() {
+    let (o, path) = (Onboarding::new(true).await, db("copied-earlier"));
+    let s = Server::start(&o, o.config(), &path, Duration::from_secs(3600)).await;
+    owe(&path, o.identity(), U256::from(LINK_FEE));
+    let request = o.request_for(&o.onboarding()).await;
+    let (accepted, send, block) = s.copied_earlier(&o, &request).await;
+    let resent = o.owner.send_raw_transaction(&send).await.unwrap();
+    let resent = *resent.tx_hash();
+    o.owner.evm_mine(None).await.unwrap();
+    o.owner.anvil_set_auto_mine(true).await.unwrap();
+    let done = s.settle(&o, &accepted["id"], "included").await;
+    assert_eq!(done["reverted"], true, "{done}");
+    let landed = o.owner.get_transaction_receipt(resent).await.unwrap();
+    assert_eq!(landed.unwrap().block_number, Some(block + 1));
+    let spent = cost(&o, &done).await;
+    let balance = |n: u64| o.owner.get_balance(o.relayer_address).block_id(n.into());
+    let (parent, at) = (
+        balance(block).await.unwrap(),
+        balance(block + 1).await.unwrap(),
+    );
+    assert_eq!(at + spent, parent, "not its send's own block");
+    let stats = stats(&path).unwrap();
+    assert_eq!(
+        (stats.debt, stats.spent, stats.repaid),
+        (U256::ZERO, spent, o.refund())
+    );
+    s.past_lag(&o).await;
+    let (code, served) = s.relay(&o.new_device(2).await).await;
+    assert_eq!(code, 202, "repaid a block ahead, yet refused: {served}");
+}
+
+/// A repay a stranger lands before the relayer's send is cancelled is paid by its
+/// refund since the send's pinned block: the cancel clears the debt, and the ledger's
+/// `repaid` counts R.
+#[tokio::test]
+async fn a_cancel_after_a_strangers_copy_is_paid() {
+    let (o, path) = (Onboarding::new(true).await, db("copied-cancel"));
+    let s = Server::start(&o, o.config(), &path, Duration::from_secs(3600)).await;
+    owe(&path, o.identity(), U256::from(LINK_FEE));
+    let request = o.request_for(&o.onboarding()).await;
+    let (accepted, ..) = s.copied_earlier(&o, &request).await;
+    o.owner.anvil_set_auto_mine(true).await.unwrap();
+    let done = s.settle(&o, &accepted["id"], "cancelled").await;
+    let cancel: B256 = done["txHashes"][1].as_str().unwrap().parse().unwrap();
+    let receipt = o.owner.get_transaction_receipt(cancel).await.unwrap();
+    let stats = stats(&path).unwrap();
+    assert_eq!(
+        (stats.debt, stats.spent, stats.repaid),
+        (U256::ZERO, gas_cost(&receipt.unwrap()), o.refund())
+    );
+}
+
 /// A request that fails before its send costs the relayer nothing: its gas does not
 /// stay counted in its client's window, and the client's next request is served.
 #[tokio::test]

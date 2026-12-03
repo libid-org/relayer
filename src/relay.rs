@@ -2,9 +2,9 @@
 //! send and cancels, and what it cost and repaid; sent one at a time by the one writer
 //! of the key's nonces, each at a pinned block, watched to a receipt, and cancelled
 //! when its inclusion window ends. A charged row goes `receipt_lag_blocks` after its
-//! receipt. Each charge is booked in the ledger and, unless it is a cancel or the
-//! relayer cannot tell what landed, in its identity's debt, which the identity repays
-//! before it is sponsored again.
+//! receipt. Each charge is booked in the ledger and, unless it is an unpaid cancel or
+//! the relayer cannot tell what landed, in its identity's debt, which the identity
+//! repays before it is sponsored again.
 
 use std::{
     collections::{
@@ -137,7 +137,7 @@ struct Charge {
     refunded: U256,
     /// What of it its identity owes: `spent - refunded`, or 0 for the relayer's own.
     loss: U256,
-    /// It landed, reverted or not, with no refund in its block.
+    /// Its send landed, reverted or not, with no refund since the send's pinned block.
     unpaid: bool,
     /// The relayer cannot tell what landed: the debt its row was admitted to repay is
     /// taken as repaid.
@@ -237,13 +237,13 @@ const NODE_GAS: &str = "node-gas";
 const IP_GAS: &str = "ip-gas";
 
 /// The schema version, `PRAGMA user_version`, a database must have.
-const VERSION: i32 = 10;
+const VERSION: i32 = 11;
 
 /// The tables, created in a new database.
 const SCHEMA: &str = include_str!("schema.sql");
 
-/// An included row whose charge is not yet booked.
-const UNCHARGED: &str = "status = 'included' AND loss IS NULL";
+/// A landed row whose charge is not yet booked.
+const UNCHARGED: &str = "status IN ('included', 'cancelled') AND loss IS NULL";
 
 /// A row in flight at the key's mined count `?1`: sent, or ended at a nonce the count
 /// no longer covers.
@@ -311,6 +311,8 @@ struct Sent {
     cancel: Option<Bytes>,
     /// The time of the block the send was signed at.
     signed_at: u64,
+    /// The hash of that block.
+    pinned: B256,
 }
 
 impl Sent {
@@ -749,40 +751,38 @@ impl<P: Provider> Relayer<P> {
         debt(&self.db())
     }
 
-    /// What `receipt` of `id`'s send `send`, or of a cancel, cost the relayer: its gas
-    /// and L1 fee, plus its value when a batch that ran skipped its refund; and R less
-    /// the value it fronted refunded when the key's balance over its block rose by at
-    /// least that less `cost`, whoever's copy of the batch paid it. `None` while the
-    /// balances are unread, until `receipt_lag_blocks` past its block, then its gas and
-    /// L1 fee, unattributed. A cancel is the relayer's own; a send not refunded is
-    /// unpaid.
+    /// What `receipt` of `sent`'s send, or of a cancel, cost the relayer: its gas and
+    /// L1 fee, plus its value when a batch that ran skipped its refund; and R less the
+    /// value it fronted refunded when the key's balance from the send's pinned block to
+    /// the receipt's rose by at least that less `cost`, whoever's copy of the batch
+    /// paid it. `None` while the balances are unread, until `receipt_lag_blocks` past
+    /// its block, then its gas and L1 fee, unattributed. A cancel not refunded is the
+    /// relayer's own; a send not refunded is unpaid.
     async fn charge(
         &self,
         cancel: bool,
-        send: &[u8],
+        sent: &Sent,
         receipt: &AnyTransactionReceipt,
         net: U256,
         head: &Head,
     ) -> Result<Option<Charge>, Error> {
         let gas = U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price);
         let cost = gas + l1_fee(receipt).map_err(unreadable)?;
-        if cancel {
-            return Ok(Some(Charge::borne(cost)));
-        }
-        let value = TxEnvelope::decode_2718(&mut &send[..])
+        let value = TxEnvelope::decode_2718(&mut &sent.send[..])
             .map_err(unreadable)?
             .value();
-        let fronted = match receipt.status() {
+        let fronted = match receipt.status() && !cancel {
             true => value,
-            false => U256::ZERO, // a revert returns it
+            false => U256::ZERO, // a revert returns it; a cancel sends none
         };
         // R less the value fronted: `R - value`, or R when a copy ran the batch.
         let received = net + value - fronted;
         let block = receipt.block_number.unwrap_or_default();
-        Ok(match self.balances(receipt).await {
-            Ok((parent, at)) if at + cost >= parent + received => {
+        Ok(match self.balances(sent.pinned, receipt).await {
+            Ok((pinned, at)) if at + cost >= pinned + received => {
                 Some(Charge::owed(cost, received, false))
             }
+            Ok(_) if cancel => Some(Charge::borne(cost)),
             Ok(_) => Some(Charge::owed(cost + fronted, U256::ZERO, true)),
             Err(_) if head.number < block + self.config.receipt_lag_blocks => None,
             Err(e) => {
@@ -793,20 +793,17 @@ impl<P: Provider> Relayer<P> {
         })
     }
 
-    /// The key's balance before and after `receipt`'s block, read by block hash.
+    /// The key's balance at the canonical block `pinned` and after `receipt`'s block,
+    /// read by block hash.
     async fn balances(
         &self,
+        pinned: B256,
         receipt: &AnyTransactionReceipt,
     ) -> Result<(U256, U256), Error> {
         let hash = receipt.block_hash.ok_or("a receipt with no block hash")?;
-        let block = self.provider.get_block_by_hash(hash).await?;
-        let parent = block.ok_or("no receipt block")?.header.parent_hash;
-        let balance = |h| {
-            self.provider
-                .get_balance(self.config.relayer)
-                .block_id(BlockId::hash(h))
-        };
-        Ok((balance(parent).await?, balance(hash).await?))
+        let balance = |at| self.provider.get_balance(self.config.relayer).block_id(at);
+        let start = balance(BlockId::hash_canonical(pinned)).await?;
+        Ok((start, balance(BlockId::hash(hash)).await?))
     }
 
     /// Record `id`'s receipt from any of its transactions with its charge, unless
@@ -839,7 +836,7 @@ impl<P: Provider> Relayer<P> {
             }
             let cancel = i > 0;
             let status = if cancel { "cancelled" } else { "included" };
-            let charge = self.charge(cancel, &sent.send, &receipt, net, head).await?;
+            let charge = self.charge(cancel, &sent, &receipt, net, head).await?;
             self.set_status(id, status, Some((&receipt, charge)), None)?;
             return Ok(true);
         }
@@ -938,7 +935,7 @@ impl<P: Provider> Relayer<P> {
         if let Err(refusal) = async { vouched.await.and(run.await) }.await {
             return self.strike(&mut ticking.send, id, refusal);
         }
-        self.commit(id, &attempt, worst, head.time)?;
+        self.commit(id, &attempt, worst, head)?;
         match self.broadcast(&attempt, (cover, l1), None, head).await {
             Err(e) => match e.downcast::<Refused>() {
                 Ok(refused) => self.strike(&mut ticking.send, id, refused.0),
@@ -1070,7 +1067,7 @@ impl<P: Provider> Relayer<P> {
             .with_chain_id(self.config.chain_id);
         let attempt = self.sign(cancel, true).await?;
         let worst = most(&TxEnvelope::decode_2718(&mut &attempt.raw[..])?, l1);
-        self.commit(id, &attempt, worst, head.time)?;
+        self.commit(id, &attempt, worst, head)?;
         self.broadcast(&attempt, Default::default(), None, head)
             .await
             .map(drop)
@@ -1165,16 +1162,23 @@ impl<P: Provider> Relayer<P> {
         let tx = db.transaction()?;
         tx.execute(
             "UPDATE identities SET status = 'queued', nonce = NULL, send = NULL, \
-             hashes = NULL, signed_at = NULL, worst = NULL WHERE hashes = ?1",
+             hashes = NULL, signed_at = NULL, pinned = NULL, worst = NULL \
+             WHERE hashes = ?1",
             [&a.hash[..]],
         )?;
         tx.execute("UPDATE nonce SET next = ?1 WHERE next = ?1 + 1", [a.nonce])?;
         Ok(tx.commit()?)
     }
 
-    /// Store `a`, signed at a block of time `at`, with the row's worst raised to
-    /// `worst`, and the next nonce past it, in one transaction; a send marks `id` sent.
-    fn commit(&self, id: B256, a: &Attempt, worst: U256, at: u64) -> Result<(), Error> {
+    /// Store `a`, signed at `head`, with the row's worst raised to `worst`, and the next
+    /// nonce past it, in one transaction; a send marks `id` sent, pinned at `head`.
+    fn commit(
+        &self,
+        id: B256,
+        a: &Attempt,
+        worst: U256,
+        head: &Head,
+    ) -> Result<(), Error> {
         let mut db = self.db();
         let tx = db.transaction()?;
         let (raw, worst) = (&a.raw[..], worst.to_be_bytes::<32>());
@@ -1190,9 +1194,17 @@ impl<P: Provider> Relayer<P> {
         } else {
             tx.execute(
                 "UPDATE identities SET status = 'sent', at = unixepoch(), nonce = ?2, \
-                 send = ?3, cancel = NULL, hashes = ?4, signed_at = ?5, worst = ?6 \
-                 WHERE id = ?1",
-                params![&id[..], a.nonce, raw, &a.hash[..], at, worst],
+                 send = ?3, cancel = NULL, hashes = ?4, signed_at = ?5, pinned = ?6, \
+                 worst = ?7 WHERE id = ?1",
+                params![
+                    &id[..],
+                    a.nonce,
+                    raw,
+                    &a.hash[..],
+                    head.time,
+                    &head.hash[..],
+                    worst
+                ],
             )?;
         }
         tx.execute("UPDATE nonce SET next = max(next, ?1)", [a.nonce + 1])?;
@@ -1274,7 +1286,8 @@ impl<P: Provider> Relayer<P> {
 
     /// `id`'s signed transactions, once sent.
     fn sent(&self, id: B256) -> Result<Option<Sent>, Error> {
-        let sql = "SELECT nonce, hashes, send, cancel, signed_at FROM identities \
+        let sql =
+            "SELECT nonce, hashes, send, cancel, signed_at, pinned FROM identities \
                    WHERE id = ?1 AND send IS NOT NULL";
         let row = |r: &Row| {
             let hashes = r.get::<_, Vec<u8>>(1)?;
@@ -1284,6 +1297,7 @@ impl<P: Provider> Relayer<P> {
                 send: r.get::<_, Vec<u8>>(2)?.into(),
                 cancel: r.get::<_, Option<Vec<u8>>>(3)?.map(Into::into),
                 signed_at: r.get(4)?,
+                pinned: b256(r, 5)?,
             })
         };
         Ok(self.db().query_row(sql, [&id[..]], row).optional()?)
