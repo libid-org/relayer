@@ -643,6 +643,39 @@ async fn a_high_tip_is_quoted_at_most_a_sends_cap() {
     // At M = 100% the cap is under the base fee grown over the validity and the window.
     let q = o.quote_with(&at(100), &b).await;
     assert_eq!(q.max_fee_per_gas, grow(15), "not at the floor");
+    // Under the cap, the floor and the tip every block of the last 10 paid.
+    let q = o.quote_with(&at(u64::MAX), &b).await;
+    let tip = 1_000_000_000_000;
+    assert_eq!(
+        q.max_fee_per_gas,
+        grow(15) + tip,
+        "not the floor and the tip"
+    );
+}
+
+/// Reverts unless the block's timestamp is above the word it is called with.
+const AFTER: &str = "5f354211600a575f5ffd5b00";
+
+/// A draft runs in a block at the end of the inclusion window: a call that needs a
+/// later block reverts its quote.
+#[tokio::test]
+async fn a_draft_runs_at_the_end_of_the_inclusion_window() {
+    let o = Onboarding::new(true).await;
+    let probe = Address::repeat_byte(0x7e);
+    o.set_code(probe, AFTER).await;
+    let late = o.now().await + o.config().inclusion_window.as_secs();
+    let quote = async |after: u64| {
+        let mut calls = o.onboarding();
+        calls.push(call(probe, U256::ZERO, U256::from(after).to_be_bytes_vec()));
+        let b = Batch(calls, o.value, vec![&o.k], None);
+        o.try_quote(&o.config(), &b).await
+    };
+    quote(late - 1).await.unwrap();
+    let refused = quote(late).await;
+    assert!(
+        matches!(refused, Err(Refusal::Reverted { .. })),
+        "{refused:?}"
+    );
 }
 
 /// An existing wallet's batch without a login, signed by a key with no session there,
