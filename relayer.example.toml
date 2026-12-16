@@ -1,0 +1,116 @@
+# The libID relayer on one chain: `relayer --config relayer.toml run`.
+#
+# Every key is required unless marked optional. Durations are humantime ("200ms",
+# "10s", "1h"); wei amounts are decimal strings. Relative paths are read from this
+# file's directory. RELAYER_RPC_URL, RELAYER_SIGNER and RELAYER_PORT override the
+# file.
+
+[chain]
+# The node's JSON-RPC endpoint. Prefer RELAYER_RPC_URL when it carries an API key;
+# logs show only its scheme, host and port.
+rpc_url = "https://sepolia.base.org"
+chain_id = 84532
+# Optional: a chain-configurations network file, whose chain_id must equal the one
+# above.
+# network_file = "../chain-configurations/networks/base-sepolia.toml"
+# The chain's block time: the step of the base fee's growth. On an OP-stack chain, or
+# with fee_params = "header", start refuses one 25% off the chain's.
+block_time = "200ms"
+# How often the relayer ticks, above 0. /health answers 503 once no tick succeeded for
+# tick_timeout and ten of these.
+poll_interval = "1s"
+
+[contracts]
+# The wallet factory; chain-configurations does not list it yet.
+factory = "0x0000000000000000000000000000000000000000"
+
+[key]
+# Optional: a 64-hex-digit private key, or an AWS KMS key id, alias or ARN, with its
+# credentials from the AWS environment. Prefer RELAYER_SIGNER, so this file holds no
+# secret.
+# signer = "alias/libid-relayer"
+# The signer's address, checked at start. Every refund pays it.
+address = "0x0000000000000000000000000000000000000000"
+
+[fees]
+# How long a send may take to be included, and how long a quote stays valid; the fee
+# cap covers the base fee's growth over both.
+inclusion_window = "10s"
+quote_validity = "10s"
+# Optional, "60s" by default: how long a request may wait queued. A batch's
+# deadline may run this much past a quote's validity and inclusion_window.
+queue_wait = "60s"
+# The fee-history percentile of a send's tip, between 50 and 90.
+tip_percentile = 75.0
+# "op-stack" bounds the L1 fee with the gas price oracle; "none" on anvil.
+l1_fee = "op-stack"
+# k: the refund covers k percent of getL1FeeUpperBound, at least 100.
+l1_margin_percent = 130
+# M: a send's fee cap is at most M percent of the base fee. Keep it at least the
+# base fee's growth over inclusion_window, 201% on Base Sepolia; start warns when
+# it is under.
+max_fee_percent = 210
+# A cancel's highest fee cap, in percent of the base fee: at least 1.1 × M.
+max_cancel_fee_percent = 1000
+# "header" reads an OP-stack header's extraData; or a fixed rule:
+# fee_params = { fixed = { denominator = 8, elasticity = 2, min_base_fee = 0 } }
+fee_params = "header"
+# Optional, 10 by default: while the ledger's spent is above its repaid, a quote adds
+# a surcharge of this percent of its minRefund, served in /v1/config as feePercent.
+fee_percent = 10
+
+[state]
+# The SQLite ledger, one row per genesis identity, locked by one relayer at a time
+# at `<db>.lock`.
+db = "relayer.db"
+# Optional, "30s" by default, above 0: the most a tick and each node request take.
+# A tick past it is dropped and logged; the next resumes its sends.
+tick_timeout = "30s"
+
+[http]
+# The API and /health, on every interface. RELAYER_PORT overrides it.
+port = 8080
+# /metrics, on every interface.
+metrics_port = 9090
+# A request over it answers 408; past the limit, requests wait.
+request_timeout = "30s"
+concurrency_limit = 64
+
+[limits]
+# Optional, this by default: the gas one identity's session batches may be sponsored
+# per window, as `<count>/<window>` entries; K, M and G count in powers of ten. A
+# batch over a full window is WindowFull. Sign-in batches, which take a fresh proof,
+# do not count.
+per_node_gas = "2M/1h,15M/24h"
+# Optional, 1000000 and 300000 by default: the highest gas limit of a session batch,
+# signed only by live sessions of an existing wallet, and of a repay batch, refund
+# calls only. Each at most per_node_gas's smallest window.
+session_gas_limit = 1000000
+repay_gas_limit = 300000
+# Optional, off by default: per-IP windows of every batch's gas, keyed on the
+# rightmost X-Forwarded-For entry, IPv6 at its /48; a relay without the header is
+# refused. Only behind a proxy that appends it, such as an AWS ALB.
+# per_ip = true
+# per_ip_gas = "20M/1h,100M/24h"
+# Optional, "24h" by default, with per_ip: how long a batch that lands with no refund
+# in its block holds its client IP (ClientHeld) for identities that never repaid a
+# batch.
+loss_hold = "24h"
+# Optional, true by default except on chain 1: whether a batch that creates its
+# wallet is sponsored; else OnboardingUnsponsored. Never on chain 1.
+# sponsor_onboarding = false
+# The highest gas limit a request may be priced for: a real-proof onboarding's
+# createAndExecute is priced near 5.6M.
+max_gas_limit = 8000000
+# The most value, in wei, a batch may ask the relayer to front. Unset, no cap.
+# max_value = "10000000000000000"
+# The wallet releases whose AUTHORIZED data the relayer decodes.
+supported_releases = [1]
+# Ticks of node errors on a request before it fails, and of a receipt that does
+# not parse before it is charged at its worst without its value.
+node_error_ticks = 5
+# Blocks a receipt may lag its mined nonce before sending pauses, at least 1; a
+# paid request's row is dropped this many blocks after its receipt.
+receipt_lag_blocks = 50
+# The balance below which start warns and sending pauses.
+min_balance = "50000000000000000"
