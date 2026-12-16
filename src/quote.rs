@@ -261,6 +261,27 @@ mod tests {
     }
 
     #[test]
+    fn a_refund_drafted_at_zero_costs_a_value_transfer() {
+        let message = ExecuteMessage::default();
+        let signature = |n| SessionSignature {
+            key: Bytes::from([n; 20]),
+            signature: Bytes::from([n; 65]),
+        };
+        let authorization = ExecuteAuthorization {
+            signatures: vec![signature(1), signature(2)],
+            ..Default::default()
+        };
+        let refunds = [U256::ZERO].into_iter();
+        let costs = WalletGas::vendored();
+        let base = costs.verify_tail()
+            + costs.verify(KeyKind::Ecdsa)
+            + gas::fillable(&message, &authorization, refunds.clone());
+        // `CALL` charges 9000 for a nonzero value.
+        let priced = unmeasured(&message, &authorization, refunds, &[]);
+        assert_eq!(priced, base + 9_000);
+    }
+
+    #[test]
     fn a_cut_at_its_calldata_floor_falls_back_to_the_whole_run() {
         // 21000, and 40 a nonzero byte, 10 a zero one.
         assert_eq!(gas::floor(&[1; 100]), 25_000);
