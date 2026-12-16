@@ -336,6 +336,40 @@ impl Provider for Racing {
     }
 }
 
+/// Sets the identity's debt in the ledger at `.1` as a run is simulated: after a check
+/// reads its terms, before it queues.
+struct Indebting(DynProvider, PathBuf, (B256, B256), U256);
+
+impl Provider for Indebting {
+    fn root(&self) -> &alloy::providers::RootProvider {
+        self.0.root()
+    }
+
+    fn simulate<'req>(
+        &self,
+        payload: &'req alloy::rpc::types::simulate::SimulatePayload,
+    ) -> alloy::providers::RpcWithBlock<
+        &'req alloy::rpc::types::simulate::SimulatePayload,
+        Vec<alloy::rpc::types::simulate::SimulatedBlock<alloy::rpc::types::Block>>,
+    > {
+        owe(&self.1, self.2, self.3);
+        self.0.simulate(payload)
+    }
+}
+
+/// A debt raised between a batch's check and its queueing refuses it, a sign-in too:
+/// it repays only the debt it was checked with.
+#[tokio::test]
+async fn a_debt_raised_after_the_check_refuses_the_batch() {
+    let o = Onboarding::new(true).await;
+    let (path, debt) = (db("raised"), U256::ONE);
+    let indebting = Indebting(o.relayer.clone(), path.clone(), o.identity(), debt);
+    let r = Relayer::start(indebting, o.config(), &path).await.unwrap();
+    let refused = r.relay(&o.request_for(&o.onboarding()).await).await;
+    let owed = matches!(refused, Err(Refusal::DebtOwed { debt: d }) if d == debt);
+    assert!(owed, "{refused:?}");
+}
+
 /// One id and one transaction for a request delivered twice, across a restart
 /// too; another batch of the busy identity is refused; its paid row is dropped
 /// `receipt_lag_blocks` after its receipt; a foreign nonce refuses start after that.
