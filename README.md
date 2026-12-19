@@ -83,7 +83,8 @@ setting, a zero `block_time`, `poll_interval`, `request_timeout`,
 `tick_timeout` or `concurrency_limit`, an `inclusion_window`, `quote_validity`,
 `queue_wait` or `loss_hold` not in whole seconds, a `tip_percentile` outside 50
 to 90, a `max_gas_limit` above 2^24 (EIP-7825), an `l1_margin_percent` under
-100, a `receipt_lag_blocks` or `node_error_ticks` of 0, a `session_gas_limit`
+100, a `receipt_lag_blocks` or `node_error_ticks` of 0, a fixed `fee_params`
+with a `denominator` or `elasticity` of 0, a `session_gas_limit`
 or `repay_gas_limit` of 0 or
 over `max_gas_limit` or `per_node_gas`'s smallest window, a `max_gas_limit` over
 `per_ip_gas`'s, `per_ip_gas` without `per_ip`, `sponsor_onboarding = true` on

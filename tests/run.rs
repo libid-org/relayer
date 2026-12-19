@@ -122,7 +122,7 @@ fn settings_it_cannot_run_with_are_refused() {
         move |n: &str| (n == name).then(|| value.to_owned())
     };
     #[rustfmt::skip]
-    let rows: [(&str, &str, &str, &str); 28] = [
+    let rows: [(&str, &str, &str, &str); 29] = [
         ("poll_interval = \"1s\"", "poll_interval = \"0s\"", "", "poll_interval"),
         ("concurrency_limit = 64", "concurrency_limit = 0", "", "concurrency_limit"),
         ("request_timeout = \"30s\"", "request_timeout = \"0s\"", "", "request_timeout"),
@@ -143,6 +143,7 @@ fn settings_it_cannot_run_with_are_refused() {
         ("max_gas_limit = 8000000", "max_gas_limit = 16777216", "", ""),
         ("l1_margin_percent = 130", "l1_margin_percent = 99", "", "l1_margin"),
         ("receipt_lag_blocks = 50", "receipt_lag_blocks = 0", "", "receipt_lag_blocks"),
+        ("fee_params = \"header\"", "fee_params = { fixed = { denominator = 0, elasticity = 2, min_base_fee = 0 } }", "", "fixed denominator 0"),
         ("session_gas_limit = 1000000", "session_gas_limit = 2000001", "", "session_gas_limit 2000001 is over per_node_gas's"),
         ("repay_gas_limit = 300000", "repay_gas_limit = 2000001", "", "repay_gas_limit 2000001 is over per_node_gas's"),
         ("max_gas_limit = 8000000", "max_gas_limit = 900000", "", "session_gas_limit 1000000 is over max_gas_limit"),

@@ -255,8 +255,8 @@ impl Config {
     /// Refuses settings the sender cannot keep: no supported release, a max gas limit
     /// above [`MAX_TX_GAS`], an inclusion window shorter than two blocks, a max cancel
     /// fee below 1.1 × M, a tip percentile outside 50 to 90, an L1 margin under 100%,
-    /// no receipt lag, a gas cap that its windows never admit, or onboarding sponsored
-    /// on chain 1.
+    /// no receipt lag, a fixed fee rule with a 0 denominator or elasticity, a gas cap
+    /// that its windows never admit, or onboarding sponsored on chain 1.
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.supported_releases.is_empty() {
             return Err("supported_releases is empty; list a release".into());
@@ -301,6 +301,13 @@ impl Config {
         }
         if self.node_error_ticks == 0 {
             return Err("node_error_ticks is 0; set it to 1 or more".into());
+        }
+        if let FeeParams::Fixed(rule) = self.fee_params {
+            let (d, e) = (rule.denominator, rule.elasticity);
+            if d == 0 || e == 0 {
+                let rule = format!("fixed denominator {d} or elasticity {e}");
+                return Err(format!("fee_params' {rule} is 0; set both above 0"));
+            }
         }
         if self.max_gas_limit > MAX_TX_GAS {
             let max = self.max_gas_limit;
