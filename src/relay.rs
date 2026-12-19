@@ -387,7 +387,9 @@ impl<P: Provider> Relayer<P> {
         let mut lock = db.as_os_str().to_owned();
         lock.push(".lock");
         let lock = PathBuf::from(lock);
-        let file = File::create(&lock)?;
+        let unopened =
+            |path: &Path, e: String| format!("{} cannot be opened: {e}", path.display());
+        let file = File::create(&lock).map_err(|e| unopened(&lock, e.to_string()))?;
         match file.try_lock() {
             Err(std::fs::TryLockError::WouldBlock) => {
                 let held = format!("{} is held by another relayer", lock.display());
@@ -400,7 +402,7 @@ impl<P: Provider> Relayer<P> {
             }
             Ok(()) => {}
         }
-        let mut conn = Connection::open(db)?;
+        let mut conn = Connection::open(db).map_err(|e| unopened(db, e.to_string()))?;
         let tables: u64 =
             conn.query_row("SELECT count(*) FROM sqlite_master", [], first)?;
         if tables == 0 {

@@ -1034,6 +1034,16 @@ async fn a_receipt_with_no_block_is_not_charged() {
     o.settle(&r, id, included).await;
 }
 
+/// A ledger start cannot open, in a directory that does not exist, is named.
+#[tokio::test]
+async fn a_ledger_start_cannot_open_is_named() {
+    let o = Onboarding::new(true).await;
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-such-dir");
+    let started = Relayer::start(o.relayer.clone(), o.config(), &dir.join("x.db")).await;
+    let e = started.err().expect("started without a ledger");
+    assert!(e.to_string().contains("no-such-dir"), "{e}");
+}
+
 /// At a base fee of 0, a queued request whose cover no longer pays the L1 bound read at
 /// its send fails `RefundTooLow`, and the queue moves on.
 #[tokio::test]

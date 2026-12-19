@@ -82,8 +82,11 @@ pub async fn run(
     }
     let stale_after = stale_after(config.tick_timeout, poll_interval);
     let relayer = Relayer::start(provider, config, &db).await?;
-    let api = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await?;
-    let metrics = TcpListener::bind((Ipv4Addr::UNSPECIFIED, metrics_port)).await?;
+    let bind = async |port| {
+        let bound = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await;
+        bound.map_err(|e| format!("port {port} cannot be bound: {e}"))
+    };
+    let (api, metrics) = (bind(port).await?, bind(metrics_port).await?);
     let service = Service::new(relayer, stale_after);
     Ok(serve(service, poll_interval, limits, (api, metrics), shutdown).await?)
 }
