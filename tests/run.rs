@@ -122,7 +122,7 @@ fn settings_it_cannot_run_with_are_refused() {
         move |n: &str| (n == name).then(|| value.to_owned())
     };
     #[rustfmt::skip]
-    let rows: [(&str, &str, &str, &str); 25] = [
+    let rows: [(&str, &str, &str, &str); 28] = [
         ("poll_interval = \"1s\"", "poll_interval = \"0s\"", "", "poll_interval"),
         ("concurrency_limit = 64", "concurrency_limit = 0", "", "concurrency_limit"),
         ("request_timeout = \"30s\"", "request_timeout = \"0s\"", "", "request_timeout"),
@@ -133,6 +133,9 @@ fn settings_it_cannot_run_with_are_refused() {
         ("", "", "RELAYER_PORT", "RELAYER_PORT 9090 is [http] metrics_port"),
         ("", "", "RELAYER_SIGNER", "RELAYER_SIGNER is empty"),
         ("", "", "RELAYER_RPC_URL", "RELAYER_RPC_URL is empty"),
+        ("rpc_url = \"https://sepolia.base.org\"", "rpc_url = \"\"", "", "[chain] rpc_url is empty"),
+        ("node_error_ticks = 5", "node_error_ticks = 0", "", "node_error_ticks is 0"),
+        ("loss_hold = \"24h\"", "loss_hold = \"500ms\"", "", "loss_hold 500ms is not whole seconds"),
         ("inclusion_window = \"10s\"", "inclusion_window = \"10500ms\"", "", "inclusion_window 10.5s is not whole seconds"),
         ("# signer = \"alias/libid-relayer\"", "signer = \"\"", "", "[key] signer is empty"),
         ("tip_percentile = 75.0", "tip_percentile = 90.0", "", ""),

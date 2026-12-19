@@ -299,6 +299,9 @@ impl Config {
         if self.receipt_lag_blocks == 0 {
             return Err("receipt_lag_blocks is 0; set it to 1 or more".into());
         }
+        if self.node_error_ticks == 0 {
+            return Err("node_error_ticks is 0; set it to 1 or more".into());
+        }
         if self.max_gas_limit > MAX_TX_GAS {
             let max = self.max_gas_limit;
             let most = format!("a transaction's {MAX_TX_GAS} (EIP-7825)");
@@ -307,9 +310,13 @@ impl Config {
         if self.block_time.is_zero() {
             return Err("block_time is 0; set it above 0".into());
         }
-        let (window, validity) = (self.inclusion_window, self.quote_validity);
-        let seconds = [("inclusion_window", window), ("quote_validity", validity)];
-        for (name, d) in seconds.into_iter().chain([("queue_wait", self.queue_wait)]) {
+        let seconds = [
+            ("inclusion_window", self.inclusion_window),
+            ("quote_validity", self.quote_validity),
+            ("queue_wait", self.queue_wait),
+            ("loss_hold", self.loss_hold),
+        ];
+        for (name, d) in seconds {
             if d.subsec_nanos() != 0 {
                 return Err(format!("{name} {d:?} is not whole seconds; round it"));
             }

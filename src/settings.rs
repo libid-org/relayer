@@ -279,6 +279,11 @@ impl Settings {
                     .into(),
             );
         }
+        if chain.rpc_url.as_deref() == Some("") {
+            return Err(
+                "[chain] rpc_url is empty: set it, or drop it for RELAYER_RPC_URL".into(),
+            );
+        }
         let signer = env("RELAYER_SIGNER");
         if signer.as_deref() == Some("") {
             return Err(
