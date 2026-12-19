@@ -272,6 +272,13 @@ impl Settings {
             let default = || PER_IP_GAS.parse().expect("a window spec");
             limits.per_ip_gas.unwrap_or_else(default)
         });
+        let rpc_url = env("RELAYER_RPC_URL");
+        if rpc_url.as_deref() == Some("") {
+            return Err(
+                "RELAYER_RPC_URL is empty: set it, or unset it for [chain] rpc_url"
+                    .into(),
+            );
+        }
         let signer = env("RELAYER_SIGNER");
         if signer.as_deref() == Some("") {
             return Err(
@@ -315,7 +322,7 @@ impl Settings {
         config.validate()?;
         Ok(Self {
             config,
-            rpc_url: env("RELAYER_RPC_URL").or(chain.rpc_url),
+            rpc_url: rpc_url.or(chain.rpc_url),
             signer: signer.or(key.signer),
             db: base.join(state.db),
             port,

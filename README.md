@@ -80,12 +80,14 @@ failed one an hour after it failed.
 means. Durations are humantime (`"10s"`); wei amounts are decimal strings.
 Relative paths are read from the file's directory. Loading refuses, naming the
 setting, a zero `block_time`, `poll_interval`, `request_timeout`,
-`tick_timeout` or `concurrency_limit`, a `tip_percentile` outside 50 to 90, a `max_gas_limit`
-above 2^24 (EIP-7825), an `l1_margin_percent` under 100, a
+`tick_timeout` or `concurrency_limit`, an `inclusion_window`, `quote_validity`
+or `queue_wait` not in whole seconds, a `tip_percentile` outside 50 to 90, a
+`max_gas_limit` above 2^24 (EIP-7825), an `l1_margin_percent` under 100, a
 `receipt_lag_blocks` of 0, a `session_gas_limit` or `repay_gas_limit` of 0 or
 over `max_gas_limit` or `per_node_gas`'s smallest window, a `max_gas_limit` over
 `per_ip_gas`'s, `per_ip_gas` without `per_ip`, `sponsor_onboarding = true` on
-chain 1, an API port equal to `metrics_port`, and an empty `RELAYER_SIGNER`.
+chain 1, an API port equal to `metrics_port`, and an empty `RELAYER_RPC_URL`,
+`RELAYER_SIGNER` or `[key] signer`.
 
 A tick, and each node request, ends at `tick_timeout`: a tick past it is dropped
 and logged, and the next resumes its sends, which are committed before they are

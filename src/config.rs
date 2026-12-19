@@ -307,6 +307,13 @@ impl Config {
         if self.block_time.is_zero() {
             return Err("block_time is 0; set it above 0".into());
         }
+        let (window, validity) = (self.inclusion_window, self.quote_validity);
+        let seconds = [("inclusion_window", window), ("quote_validity", validity)];
+        for (name, d) in seconds.into_iter().chain([("queue_wait", self.queue_wait)]) {
+            if d.subsec_nanos() != 0 {
+                return Err(format!("{name} {d:?} is not whole seconds; round it"));
+            }
+        }
         if self.inclusion_window < 2 * self.block_time {
             let (w, b) = (self.inclusion_window, self.block_time);
             return Err(format!(
