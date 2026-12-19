@@ -167,8 +167,9 @@ impl<P: Provider + 'static> Service<P> {
 
     /// Whether a tick succeeded, and how long ago, or since start.
     fn since_tick(&self) -> (bool, Duration) {
-        let last = Duration::from_millis(self.last_tick.load(Relaxed).saturating_sub(1));
-        (last > Duration::ZERO, self.started.elapsed() - last)
+        let stored = self.last_tick.load(Relaxed);
+        let last = Duration::from_millis(stored.saturating_sub(1));
+        (stored > 0, self.started.elapsed() - last)
     }
 
     fn refused(&self, refusal: Refusal) -> Response {
