@@ -444,7 +444,7 @@ fn described(refusal: &Refusal) -> (C, Value) {
         RefundMissing => (C::BAD_REQUEST, "no top-level Execution(relayer, R, \"\")"),
         SignInMissing => (
             C::BAD_REQUEST,
-            "the batch carries no sign-in and is not signed by live sessions alone",
+            "the batch carries no sign-in and is not signed by few enough live sessions alone",
         ),
         OnboardingUnsponsored => (C::BAD_REQUEST, "onboarding is not sponsored here"),
         RefundTooLow { .. } => (C::BAD_REQUEST, "sign a refund of at least `required`"),

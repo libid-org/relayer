@@ -2,7 +2,10 @@
 //! canonical data, the refund, the target, what kind of batch it is, the deadline
 //! and the gas limit.
 
-use std::fmt::Display;
+use std::{
+    collections::BTreeSet,
+    fmt::Display,
+};
 
 use alloy::{
     eips::BlockId,
@@ -179,7 +182,8 @@ pub enum Refusal {
     RefundMissing,
     /// The batch carries no sign-in, a top-level `addSessionByLogin` of the wallet or
     /// its `linkIdentity` while it never had a session, and is not a batch of an
-    /// existing wallet signed only by sessions live at its `at`.
+    /// existing wallet signed only by sessions live at its `at`, at most
+    /// [`SESSIONS`] of them.
     SignInMissing,
     /// The batch creates its wallet on a chain that sponsors no onboarding.
     OnboardingUnsponsored,
@@ -452,8 +456,11 @@ pub(crate) async fn kind<P: Provider>(
     }
 }
 
+/// The most sessions a session batch is signed by.
+pub const SESSIONS: usize = 16;
+
 /// Every one of `authorization`'s signatures, at least one, is by a session of `wallet`
-/// live now and active before `at`.
+/// live now and active before `at`, of at most [`SESSIONS`]; each read once.
 async fn live<P: Provider>(
     provider: &P,
     wallet: Address,
@@ -461,15 +468,18 @@ async fn live<P: Provider>(
     at: u64,
 ) -> Result<bool, Refusal> {
     let wallet = IWebWallet::new(wallet, provider);
-    let signatures = &authorization.signatures;
-    for signature in signatures {
-        let session = wallet.sessionOf(signature.key.clone());
-        let session = session.call().await.map_err(node)?;
+    let keys: BTreeSet<&Bytes> =
+        authorization.signatures.iter().map(|s| &s.key).collect();
+    if keys.is_empty() || keys.len() > SESSIONS {
+        return Ok(false);
+    }
+    for key in keys {
+        let session = wallet.sessionOf(key.clone()).call().await.map_err(node)?;
         if session.identity == B256::ZERO || session.activeAt.to::<u64>() >= at {
             return Ok(false);
         }
     }
-    Ok(!signatures.is_empty())
+    Ok(true)
 }
 
 /// `SignInMissing` unless the batch signs its wallet in: a top-level call of the wallet,

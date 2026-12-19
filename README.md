@@ -156,7 +156,7 @@ had a session, as a new wallet's onboarding does. With
 `sponsor_onboarding = false`, the default on chain 1, one that creates its
 wallet is `OnboardingUnsponsored`. It also pays for a session batch: one of an
 existing factory wallet whose every signature is by a session live at the
-batch's `at`, at most `session_gas_limit` (`/v1/config`'s
+batch's `at`, at most 16 sessions, at most `session_gas_limit` (`/v1/config`'s
 `sessionGasLimit`), its refund calls `(relayer, R, "")`
 anywhere in it and summed. Anything else is `SignInMissing`, quoted or
 relayed. A below-quorum draft's dummy signature stops its run before the

@@ -320,3 +320,56 @@ async fn an_empty_escrow_is_refused_as_nothing_held() {
         ("NothingHeld", vec!["HandleEscrow"])
     );
 }
+
+/// Counts the `eth_call`s it forwards.
+struct Counting(DynProvider, std::sync::atomic::AtomicUsize);
+
+impl Provider for Counting {
+    fn root(&self) -> &alloy::providers::RootProvider {
+        self.0.root()
+    }
+
+    fn call(
+        &self,
+        tx: TransactionRequest,
+    ) -> alloy::providers::EthCall<alloy::network::Ethereum, Bytes> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.call(tx)
+    }
+}
+
+/// A batch signed by many sessions, or by one session many times, costs its check a
+/// few session reads, on a wallet whose every session reads as live.
+#[tokio::test]
+async fn many_signatures_cost_a_few_session_reads() {
+    let o = Onboarding::new(true).await;
+    let wallet = Address::repeat_byte(0x5e);
+    o.set_code(wallet, "600160005260c06000f3").await; // identity 1, active from 0
+    let keys: Vec<_> = (0..40).map(|_| PrivateKeySigner::random()).collect();
+    let calls = vec![o.repay(o.refund())];
+    let counting = Counting(o.relayer.clone(), Default::default());
+    for (name, signers) in [
+        ("distinct", keys.iter().collect()),
+        ("repeated", vec![&keys[0]; keys.len()]),
+    ] {
+        let b = Batch(calls.clone(), U256::ZERO, signers, None);
+        let data = o.authorize(&b, Some(&[CALL_GAS])).await;
+        let request = Request {
+            wallet,
+            create: None,
+            ..o.request(data)
+        };
+        counting.1.store(0, std::sync::atomic::Ordering::Relaxed);
+        let refused = request
+            .check_with(&counting, &o.config(), owing_nothing)
+            .await
+            .err();
+        let reads = counting.1.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(reads < 10, "{name}: {reads} eth_calls, {refused:?}");
+    }
+    let most = format!("at most {} sessions", relayer::check::SESSIONS);
+    assert!(
+        include_str!("../README.md").contains(&most),
+        "README: {most}"
+    );
+}
