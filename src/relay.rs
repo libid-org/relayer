@@ -1684,8 +1684,9 @@ fn most(tx: &TxEnvelope, l1: U256) -> U256 {
 /// transaction over the node's size.
 const FOR_GOOD: [&str; 4] = ["fee", "gas", "funds", "oversized"];
 
-/// Words of a pool's refusal that may pass: a replacement or an underpriced send.
-const FOR_NOW: [&str; 2] = ["replacement", "underpriced"];
+/// Words of a pool's refusal that may pass: a replacement, an underpriced send, or one
+/// too cheap to compete in a full pool.
+const FOR_NOW: [&str; 3] = ["replacement", "underpriced", "compete"];
 
 /// The lowercase words of `message`, a camelCase one split at each capital.
 fn words(message: &str) -> Vec<String> {
@@ -1717,12 +1718,14 @@ fn pool_refused(message: &str) -> bool {
 }
 
 /// A node error that the same run or send meets again: an error response naming
-/// [`FOR_GOOD`] in whole words.
+/// [`FOR_GOOD`] in whole words and no [`FOR_NOW`] one.
 fn deterministic(e: &str) -> bool {
     let Some(message) = answered(e) else {
         return false;
     };
-    words(message).iter().any(|w| FOR_GOOD.contains(&&w[..]))
+    let words = words(message);
+    let named = |list: &[&str]| words.iter().any(|w| list.contains(&&w[..]));
+    named(&FOR_GOOD) && !named(&FOR_NOW)
 }
 
 /// A failure as stored: its name and its fields, a node error's text redacted.
@@ -1908,6 +1911,7 @@ mod tests {
             (answer("header not found"), false),
             (answer("oversized data"), true),
             (answer("FeeTooLow"), true),
+            (answer("FeeTooLowToCompete"), false),
             (TransportErrorKind::custom_str(url), false),
         ];
         for (e, expected) in cases {
@@ -1927,6 +1931,7 @@ mod tests {
             ("oversized data", true),
             ("InsufficientFunds", true),
             ("FeeTooLow", true),
+            ("FeeTooLowToCompete", true),
             ("ReplacementTransactionUnderpriced", true),
             ("UnderPriced", true),
             ("nonce too low", false),
