@@ -1593,8 +1593,8 @@ async fn explained<P: Provider>(
     let lowest = in_flight.iter().map(|a| a.0).min().unwrap_or(next);
     if mined < lowest || mined > next || !unexplained.is_empty() {
         let drift = format!("nonce drift: mined {mined}, stored next {next}");
-        let fix =
-            "wait for or inspect the key's nonce, then start on a fresh database file";
+        let fix = "start again once the node serves our receipts; if it persists, \
+                   inspect the key's nonce, then start on a fresh database file";
         return Err(format!("{drift}: {fix}").into());
     }
     Ok(())

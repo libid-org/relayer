@@ -476,7 +476,11 @@ fn described(refusal: &Refusal) -> (C, Value) {
             C::TOO_MANY_REQUESTS,
             "a batch from this IP did not repay: held until `until`",
         ),
-        RelayerUnderfunded { .. } | Paused => (C::SERVICE_UNAVAILABLE, "sending paused"),
+        RelayerUnderfunded { .. } => (
+            C::SERVICE_UNAVAILABLE,
+            "the relayer's `balance` did not cover the send's `required`",
+        ),
+        Paused => (C::SERVICE_UNAVAILABLE, "sending paused"),
         Node(_) => (C::SERVICE_UNAVAILABLE, "the node could not answer"),
     };
     let mut body = json!({"name": refusal.name(), "message": message});
@@ -484,6 +488,9 @@ fn described(refusal: &Refusal) -> (C, Value) {
     body["args"] = match refusal {
         RefundTooLow { refund, required } => {
             json!({"refund": wei(refund), "required": wei(required)})
+        }
+        RelayerUnderfunded { balance, required } => {
+            json!({"balance": wei(balance), "required": wei(required)})
         }
         GasLimitTooLow { required } => json!({ "required": required }),
         GasLimitTooHigh { max } | TooLarge { max } | DeadlineTooFar { max } => {

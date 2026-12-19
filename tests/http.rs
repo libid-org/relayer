@@ -1050,6 +1050,7 @@ async fn a_failed_request_queued_again_counts_its_gas_once() {
     let status = format!("/v1/relay/{}", accepted["id"].as_str().unwrap());
     let (_, failed) = s.call(&status, None).await;
     assert_eq!(failed["error"]["name"], "RelayerUnderfunded", "{failed}");
+    assert_eq!(failed["error"]["args"]["balance"], "1", "{failed}");
     o.set_balance(o.relayer_address, funded).await;
     assert_eq!(s.relay_from(&request, a).await.0, 202);
     assert_eq!(units(), once, "counted twice");

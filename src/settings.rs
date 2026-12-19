@@ -278,6 +278,11 @@ impl Settings {
                 "RELAYER_SIGNER is empty: set it, or unset it for [key] signer".into(),
             );
         }
+        if key.signer.as_deref() == Some("") {
+            return Err(
+                "[key] signer is empty: set it, or drop it for RELAYER_SIGNER".into(),
+            );
+        }
         let config = Config {
             chain_id: chain.chain_id,
             factory: contracts.factory,

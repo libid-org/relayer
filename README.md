@@ -217,8 +217,8 @@ A batch whose signed transaction would be over 128 KiB, which node
 pools refuse, is `TooLarge`; `/v1/config` gives that bound as
 `maxTransactionBytes`. A first send the node's pool refuses, naming in whole
 words a replacement, an underpriced or oversized transaction, a full pool
-(`is full`), fees, gas or funds, is uncommitted: refused for good (fees, gas,
-funds, oversized) it fails its request as `Node`; refused for now it holds the
+(`is full`), `fee`, `gas` or `funds`, is uncommitted: refused for good (`fee`,
+`gas`, `funds`, `oversized`) it fails its request as `Node`; refused for now it holds the
 queue and fails as `Node` after `node_error_ticks` ticks in a row; refused
 because a pending transaction of the key holds its nonce it pauses sending.
 Any other error, `nonce too low` and a rate limit included, keeps the send
