@@ -928,7 +928,7 @@ impl<P: Provider> Relayer<P> {
         let covered = u128::try_from(covered).unwrap_or(u128::MAX);
         let cap = tx.max_fee_per_gas.unwrap_or_default().min(covered);
         let cap = cap.min(head.fee_bound(&self.config));
-        if cap < head.floor {
+        if cap < head.floor || cover < now {
             let gas = U256::from(limit) * U256::from(head.floor);
             let required = refund - cover + gas + now.max(l1);
             return self.fail(id, &Refusal::RefundTooLow { refund, required });

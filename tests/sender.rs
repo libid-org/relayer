@@ -987,6 +987,37 @@ async fn an_operator_fee_pauses_sending_until_it_is_off() {
     assert!(!r.paused(), "paused with the fee off");
 }
 
+/// At a base fee of 0, a queued request whose cover no longer pays the L1 bound read at
+/// its send fails `RefundTooLow`, and the queue moves on.
+#[tokio::test]
+async fn a_cover_under_the_l1_bound_fails_at_a_zero_base_fee() {
+    let o = Onboarding::new(true).await;
+    let config = Config {
+        l1_fee: L1Fee::OpStack,
+        ..o.config()
+    };
+    // An oracle whose `getL1FeeUpperBound` is `wei`.
+    let oracle = async |wei: U256| {
+        o.set_code(ORACLE, &format!("7f{wei:064x}5f5260205ff3"))
+            .await
+    };
+    oracle(U256::ZERO).await;
+    o.owner
+        .anvil_set_next_block_base_fee_per_gas(0)
+        .await
+        .unwrap();
+    o.owner.evm_mine(None).await.unwrap();
+    let r = Relayer::start(o.relayer.clone(), config, &db("zero-base"))
+        .await
+        .unwrap();
+    let id = o.queue(&r).await;
+    oracle(o.refund()).await;
+    r.tick().await.unwrap();
+    let status = r.status(id).await.unwrap().status;
+    let failed = matches!(status, Status::Failed(Refusal::RefundTooLow { .. }));
+    assert!(failed, "{status:?}");
+}
+
 /// With M under the fee rule's growth over the window, a request sends at the floor.
 #[tokio::test]
 async fn a_max_fee_percent_under_the_window_growth_still_sends() {
