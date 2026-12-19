@@ -304,6 +304,9 @@ impl Config {
             let most = format!("a transaction's {MAX_TX_GAS} (EIP-7825)");
             return Err(format!("max_gas_limit {max} is above {most}; lower it"));
         }
+        if self.block_time.is_zero() {
+            return Err("block_time is 0; set it above 0".into());
+        }
         if self.inclusion_window < 2 * self.block_time {
             let (w, b) = (self.inclusion_window, self.block_time);
             return Err(format!(

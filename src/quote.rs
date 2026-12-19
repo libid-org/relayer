@@ -162,7 +162,7 @@ impl Draft {
         let floor = gas::grown(config, &header, growth)?;
         let grown = gas::grown(config, &header, config.quote_validity)?;
         let cap = grown.saturating_mul(config.max_fee_percent.into()) / 100;
-        let max_fee_per_gas = (floor + tip).min(cap).max(floor);
+        let max_fee_per_gas = floor.saturating_add(tip).min(cap).max(floor);
         let latest = BlockId::latest();
         let l1 = gas::l1_fee_bound(provider, config, &call, gas_limit, latest);
         let l1_fee_bound = l1.await?;

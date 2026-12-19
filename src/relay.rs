@@ -1737,7 +1737,8 @@ fn decode_failure(name: &str, detail: Option<Vec<u8>>) -> Refusal {
         },
         "UnknownWallet" => Refusal::UnknownWallet,
         "Node" => Refusal::Node(String::from_utf8_lossy(&detail).into()),
-        _ => Refusal::Expired,
+        "Expired" => Refusal::Expired,
+        other => Refusal::Node(format!("a failure stored as {other}")),
     }
 }
 
@@ -1943,5 +1944,7 @@ mod tests {
             let read = decode_failure(&name, Some(detail));
             assert_eq!(format!("{read:?}"), format!("{refusal:?}"));
         }
+        let unknown = decode_failure("Unknown", None);
+        assert!(matches!(unknown, Refusal::Node(_)), "{unknown:?}");
     }
 }
