@@ -11,6 +11,7 @@ type Rel = Relayer<DynProvider>;
 use std::sync::atomic::AtomicU8;
 
 use alloy::eips::BlockId;
+use relayer::relay::Stop;
 
 impl Onboarding {
     /// The onboarding relayed, signed to expire `secs` after the latest block.
@@ -18,6 +19,22 @@ impl Onboarding {
         let (now, calls) = (self.now().await, encode_executions(&self.onboarding()));
         let data = self.sign_until(calls, self.value, now, now + secs);
         r.relay(&self.request(data)).await
+    }
+
+    /// A batch of the onboarded wallet repaying the refund, signed by its session K.
+    async fn session_request(&self) -> Request {
+        let b = Batch(
+            vec![self.repay(self.refund())],
+            U256::ZERO,
+            vec![&self.k],
+            None,
+        );
+        let data = self.authorize(&b, Some(&[50_000])).await;
+        Request {
+            create: None,
+            gas_limit: self.limit(&data, U256::ZERO).await,
+            ..self.request(data)
+        }
     }
 
     /// The onboarding relayed by `r`, signed to expire at the latest a relay accepts.
@@ -466,7 +483,8 @@ async fn the_same_request_twice_is_one_id_and_one_transaction() {
     assert!(r.status(id).await.is_ok(), "dropped before its lag");
     o.owner.anvil_mine(Some(1), None).await.unwrap();
     r.tick().await.unwrap();
-    assert!(r.status(id).await.is_err(), "kept past its lag");
+    let gone = r.status(id).await.expect_err("kept past its lag");
+    assert!(matches!(gone.downcast_ref(), Some(Stop::Unknown)), "{gone}");
     drop(r);
     o.foreign().await;
     let refused = o.restart(&db).await.err().unwrap();
@@ -1528,9 +1546,9 @@ async fn a_loss_is_pending_until_its_balances_are_read() {
         let report = o.settle(&r, id, included).await;
         r.tick().await.unwrap();
         assert_eq!((pending(), lost()), (1, U256::ZERO), "charged before read");
-        let (now, calls) = (o.now().await, encode_executions(&o.onboarding()));
-        let again = o.request(o.sign_until(calls, o.value, now, now + o.longest() - 1));
-        assert!(r.relay(&again).await.is_err(), "relayed again uncharged");
+        let again = r.relay(&o.session_request().await).await;
+        let busy = matches!(again, Err(Refusal::IdentityBusy { id: busy }) if busy == id);
+        assert!(busy, "relayed again uncharged: {again:?}");
         if read {
             mode.store(0, Ordering::Relaxed);
         } else {
@@ -1603,10 +1621,16 @@ async fn an_unparsed_receipt_fails_charged_at_its_worst_after_its_ticks() {
         "not the relayer's, at its worst less its value"
     );
     assert_eq!(r.debt().unwrap(), U256::ZERO);
-    assert!(
-        r.relay(&request).await.is_err(),
-        "a landed batch relayed again"
-    );
+    let retry = Request {
+        create: None,
+        gas_limit: o.config().session_gas_limit,
+        ..request
+    };
+    let again = r.relay(&retry).await.err();
+    let Some(Refusal::Reverted { error: Some(e), .. }) = again else {
+        panic!("a landed batch relayed again: {again:?}")
+    };
+    assert_eq!(e.name(), "DigestSpent");
     assert_eq!(charged(), relayers, "a failed retry is charged");
 }
 
