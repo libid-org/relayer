@@ -310,6 +310,9 @@ async fn run_serves_from_a_file_and_no_output_carries_a_secret() {
     let relayer = |config: &Path, env: &[(&str, &str)], args: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_relayer"));
         command.arg("--config").arg(config).args(args);
+        for var in ["RELAYER_RPC_URL", "RELAYER_SIGNER", "RELAYER_PORT"] {
+            command.env_remove(var); // the file's, unless a row sets one
+        }
         command.env("RUST_LOG", "trace").envs(env.iter().copied());
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         command

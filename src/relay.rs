@@ -1966,9 +1966,24 @@ mod tests {
     }
 
     #[test]
-    fn a_target_failure_reads_back_as_stored() {
-        let release = Refusal::UnsupportedRelease { version: 7 };
-        for refusal in [release, Refusal::UnknownWallet] {
+    fn a_stored_failure_reads_back_as_stored() {
+        let (one, two) = (U256::from(1), U256::from(2));
+        let stored = [
+            reverted(Bytes::from_static(&[1, 2, 3, 4])),
+            Refusal::RefundTooLow {
+                refund: one,
+                required: two,
+            },
+            Refusal::RelayerUnderfunded {
+                balance: one,
+                required: two,
+            },
+            Refusal::UnsupportedRelease { version: 7 },
+            Refusal::UnknownWallet,
+            Refusal::Node("a node error".into()),
+            Refusal::Expired,
+        ];
+        for refusal in stored {
             let (name, detail) = encode_failure(&refusal);
             let read = decode_failure(&name, Some(detail));
             assert_eq!(format!("{read:?}"), format!("{refusal:?}"));

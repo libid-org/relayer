@@ -1369,8 +1369,8 @@ async fn a_tick_of_failing_sends_ends_with_the_rest_queued() {
     for id in &ids {
         statuses.push(r.status(*id).await.unwrap().status);
     }
-    let failed = matches!(statuses[0], Status::Failed(Refusal::Node(_)));
-    assert!(failed, "{statuses:?}");
+    let failed = |s: &Status| matches!(s, Status::Failed(Refusal::Node(_)));
+    assert!(statuses[..2].iter().all(failed), "{statuses:?}");
     assert!(matches!(statuses[2], Status::Queued), "{statuses:?}");
 }
 
