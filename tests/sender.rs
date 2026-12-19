@@ -182,6 +182,8 @@ const NOT_ALLOWED: u8 = 16;
 const CUTS_DOWN: u8 = 17;
 /// Answers a receipt with no block, as for a pending transaction.
 const PENDING: u8 = 18;
+/// Answers no receipt, as after a reorg that took its block back.
+const GONE: u8 = 19;
 
 const SLOWLY: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -316,6 +318,9 @@ impl Provider for Racing {
                     fields.insert("blockNumber".into(), serde_json::Value::Null);
                 }
                 return Ok(serde_json::from_value(receipt).unwrap());
+            }
+            if mode == GONE && receipt {
+                return Ok(serde_json::from_value(serde_json::Value::Null).unwrap());
             }
             if mode == L1_WEI && receipt {
                 let mut receipt: serde_json::Value =
@@ -895,6 +900,30 @@ async fn a_foreign_transaction_at_a_stored_nonce_pauses_sending() {
     drop(r);
     let refused = o.restart(&db).await.err().unwrap();
     assert!(refused.contains("inspect the key's nonce"), "{refused}");
+}
+
+/// A landed send left uncharged whose receipt a reorg takes back, its nonce still
+/// mined, is in flight again: it pauses sending `receipt_lag_blocks` later.
+#[tokio::test]
+async fn an_uncharged_send_whose_receipt_vanishes_pauses_sending() {
+    let (o, path) = (Onboarding::new(true).await, db("gone"));
+    let (r, mode) = o.armable(&path).await;
+    let id = o.queue(&r).await;
+    r.tick().await.unwrap();
+    mode.store(BLIND, Ordering::Relaxed);
+    o.settle(&r, id, |s| matches!(s, Status::Included { .. }))
+        .await;
+    assert_eq!(relayer::stats::stats(&path).unwrap().pending, 1, "charged");
+    mode.store(GONE, Ordering::Relaxed);
+    for lag in 0..=o.config().receipt_lag_blocks {
+        assert!(!r.paused(), "paused {lag} blocks after a missing receipt");
+        r.tick().await.unwrap();
+        o.owner.evm_mine(None).await.unwrap();
+    }
+    r.tick().await.unwrap();
+    let status = r.status(id).await.unwrap().status;
+    assert!(r.paused(), "no pause on a vanished receipt: {status:?}");
+    assert!(matches!(status, Status::Sent), "{status:?}");
 }
 
 /// On an OP-stack chain a rise of the oracle's bound since the check that the refund

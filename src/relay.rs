@@ -552,7 +552,8 @@ impl<P: Provider> Relayer<P> {
         step.map_err(|_| format!("a tick ran over tick_timeout {limit:?}: dropped"))?
     }
 
-    /// Resolve or rebroadcast each request in flight, drop the rows that are done,
+    /// Resolve or rebroadcast each request in flight, read again each landed one left
+    /// uncharged, in flight again when its receipt is gone, drop the rows that are done,
     /// then send the oldest queued one when none is in flight and the key's count at the
     /// pinned block is the stored next nonce, the next after a failed one until the tick
     /// has run [`FAILING_TICK`]. Above it a foreign nonce pauses sending;
@@ -582,8 +583,18 @@ impl<P: Provider> Relayer<P> {
             }
         }
         for (id, net) in self.uncharged()? {
-            let resolved = self.resolve(id, net, &head).await;
-            self.read(&mut ticking.receipt, id, resolved, mined)?;
+            match self.resolve(id, net, &head).await {
+                // A receipt a reorg removed: in flight again.
+                Ok(false) => {
+                    ticking.receipt.clear(id);
+                    if self.set_status(id, "sent", None, None)? {
+                        ticking.since.insert(id, head.time);
+                    }
+                }
+                resolved => {
+                    self.read(&mut ticking.receipt, id, resolved, mined)?;
+                }
+            }
         }
         self.prune(&head)?;
         let next = self.db().query_row("SELECT next FROM nonce", [], first)?;
