@@ -361,8 +361,10 @@ itself.
 cargo test
 ```
 
-`tests/anvil.rs` starts its own `anvil` (Foundry), which must be on `PATH`.
-`tests/e2e.rs` needs the local stack; it skips without it, and fails under CI.
+The tests start their own `anvil` (Foundry), which must be on `PATH`.
+`tests/e2e.rs` needs the local stack and is ignored by `cargo test`: run it with
+`cargo test --test e2e -- --ignored`. Without the stack it skips, and under CI
+it fails.
 
 CI (`.github/workflows/ci.yml`) runs the vendor script, then formatting,
 clippy and the tests, on the Foundry and Rust versions it pins; its `e2e` job
