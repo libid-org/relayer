@@ -320,7 +320,8 @@ before requests in flight finish.
 
 - A reorg deeper than `receipt_lag_blocks` that removes a paid send after its
   row is dropped leaves the key's nonce behind the ledger with nothing to send
-  again: sending waits for that nonce, and start refuses with nonce drift.
+  again: sending waits for that nonce, and start refuses with nonce drift. So
+  does a reorg that removes a send charged at its worst.
 - A reorg that removes the block a send was pinned at leaves its refund
   unread: its charge is the relayer's, unattributed, `receipt_lag_blocks`
   after its receipt.
