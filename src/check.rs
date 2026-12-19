@@ -17,10 +17,13 @@ use alloy::{
         U256,
     },
     providers::Provider,
-    rpc::types::{
-        simulate::SimCallResult,
-        BlockOverrides,
-        TransactionRequest,
+    rpc::{
+        json_rpc::ErrorPayload,
+        types::{
+            simulate::SimCallResult,
+            BlockOverrides,
+            TransactionRequest,
+        },
     },
     sol_types::{
         SolCall,
@@ -762,10 +765,16 @@ async fn simulate<P: Provider>(
 /// What a `Node` refusal of a node's error response starts with.
 const ANSWERED: &str = "the node answered: ";
 
+/// A node's error response to a call that reverted: code 3, or a message naming a
+/// revert, as geth's `execution reverted` with no data.
+pub(crate) fn reverts(resp: &ErrorPayload) -> bool {
+    resp.code == 3 || resp.message.contains("revert")
+}
+
 /// A revert, a node's error response, or another node error.
 pub(crate) fn refusal(e: TransportError) -> Refusal {
     match e.as_error_resp() {
-        Some(resp) if resp.code == 3 => {
+        Some(resp) if reverts(resp) => {
             reverted(resp.as_revert_data().unwrap_or_default())
         }
         Some(resp) => {
@@ -788,4 +797,22 @@ pub(crate) fn reverted(data: Bytes) -> Refusal {
 
 pub(crate) fn node(e: impl Display) -> Refusal {
     Refusal::Node(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy::rpc::json_rpc::ErrorPayload;
+
+    use super::*;
+
+    #[test]
+    fn a_revert_with_no_data_answered_as_an_error_is_a_revert() {
+        let resp = ErrorPayload {
+            code: -32000,
+            message: "execution reverted".into(),
+            data: None,
+        };
+        let refused = refusal(TransportError::ErrorResp(resp));
+        assert!(matches!(refused, Refusal::Reverted { .. }), "{refused:?}");
+    }
 }

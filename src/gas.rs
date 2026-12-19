@@ -39,6 +39,7 @@ use libid_contracts::{
 use crate::{
     check::{
         node,
+        reverts,
         Refusal,
     },
     config::{
@@ -123,9 +124,7 @@ fn reverted(e: &alloy::contract::Error) -> bool {
     use alloy::contract::Error::*;
     match e {
         ZeroData(..) => true,
-        TransportError(e) => e
-            .as_error_resp()
-            .is_some_and(|r| r.code == 3 || r.message.contains("revert")),
+        TransportError(e) => e.as_error_resp().is_some_and(reverts),
         _ => false,
     }
 }
