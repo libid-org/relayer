@@ -924,6 +924,12 @@ async fn an_uncharged_send_whose_receipt_vanishes_pauses_sending() {
     let status = r.status(id).await.unwrap().status;
     assert!(r.paused(), "no pause on a vanished receipt: {status:?}");
     assert!(matches!(status, Status::Sent), "{status:?}");
+    let hash = r.status(id).await.unwrap().tx_hashes[0];
+    mode.store(0, Ordering::Relaxed); // the receipt served again: charged, then pruned
+    r.tick().await.unwrap();
+    assert!(!r.paused(), "paused with its receipt back");
+    let spent = relayer::stats::stats(&path).unwrap().spent;
+    assert_eq!(spent, gas_cost(&o.receipt(hash).await), "uncharged");
 }
 
 /// On an OP-stack chain a rise of the oracle's bound since the check that the refund
