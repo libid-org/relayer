@@ -337,12 +337,22 @@ impl Provider for Racing {
 }
 
 /// Sets the identity's debt in the ledger at `.1` as a run is simulated: after a check
-/// reads its terms, before it queues.
+/// reads its terms, before it queues. Signs with the wrapped provider's wallet.
 struct Indebting(DynProvider, PathBuf, (B256, B256), U256);
 
 impl Provider for Indebting {
     fn root(&self) -> &alloy::providers::RootProvider {
         self.0.root()
+    }
+
+    fn fill_and_sign_transaction<'a, 'b>(
+        &'a self,
+        tx: TransactionRequest,
+    ) -> Boxed<'b, alloy::consensus::TxEnvelope>
+    where
+        'a: 'b,
+    {
+        Box::pin(self.0.fill_and_sign_transaction(tx))
     }
 
     fn simulate<'req>(
@@ -368,6 +378,28 @@ async fn a_debt_raised_after_the_check_refuses_the_batch() {
     let refused = r.relay(&o.request_for(&o.onboarding()).await).await;
     let owed = matches!(refused, Err(Refusal::DebtOwed { debt: d }) if d == debt);
     assert!(owed, "{refused:?}");
+}
+
+/// A debt cleared between a batch's check and its queueing is not the batch's to
+/// repay: reverting, it fails no repay.
+#[tokio::test]
+async fn a_debt_cleared_after_the_check_is_not_repaid() {
+    let o = Onboarding::new(true).await;
+    let path = db("cleared");
+    let clearing = Indebting(o.relayer.clone(), path.clone(), o.identity(), U256::ZERO);
+    let r = Relayer::start(clearing, o.config(), &path).await.unwrap();
+    owe(&path, o.identity(), U256::from(LINK_FEE));
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let id = o.queue(&r).await;
+    r.tick().await.unwrap();
+    o.set_code(o.wallet, "60006000fd").await; // REVERT: mined, status 0
+    let reverted = |s: &Status| matches!(s, Status::Included { reverted: true, .. });
+    o.settle(&r, id, reverted).await;
+    assert_eq!(
+        failed_repays(&path),
+        0,
+        "a repay of a debt cleared before it"
+    );
 }
 
 /// One id and one transaction for a request delivered twice, across a restart

@@ -483,9 +483,10 @@ impl<P: Provider> Relayer<P> {
         self.queue(id, wallet, &checked, message.deadline.to(), client)
     }
 
-    /// Store `checked` as `id`, queued in its identity's row, in one transaction with
-    /// its gas counted in its windows, unless [`admit`] now answers for it, its
-    /// identity's terms refuse it or grew past what it repays, its client's IP is held
+    /// Store `checked` as `id`, queued in its identity's row owing the identity's debt
+    /// as it stands, in one transaction with its gas counted in its windows, unless
+    /// [`admit`] now answers for it, its identity's terms refuse it or grew past what it
+    /// repays, its client's IP is held
     /// for an identity that never repaid, or a window has no room for its gas: its
     /// identity's for a session batch, its client's for any.
     #[allow(clippy::result_large_err)] // the `Refusal` that `relay` returns
@@ -528,7 +529,7 @@ impl<P: Provider> Relayer<P> {
             count(&db, id, (key, IP_GAS), limits, gas, now)?;
         }
         let row = (id, wallet, tx, deadline, client);
-        insert_queued(&db, row, checked).map_err(node)?;
+        insert_queued(&db, row, checked, terms.debt).map_err(node)?;
         db.commit().map_err(node)?;
         Ok((id, "queued".into()))
     }
@@ -1378,6 +1379,7 @@ fn insert_queued(
     db: &Connection,
     (id, wallet, tx, deadline, client): (B256, Address, String, u64, Option<String>),
     checked: &Checked,
+    owed: U256,
 ) -> rusqlite::Result<()> {
     let (platform, id_node) = checked.identity;
     let row = params![
@@ -1389,9 +1391,9 @@ fn insert_queued(
         word(checked.net),
         word(checked.l1_fee_bound),
         deadline,
-        word(checked.owed),
+        word(owed),
         word(checked.surcharge),
-        !checked.owed.is_zero(),
+        !owed.is_zero(),
         client
     ];
     db.execute(
