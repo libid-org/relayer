@@ -930,9 +930,9 @@ impl<P: Provider> Relayer<P> {
             .max_fee_per_gas(cap)
             .max_priority_fee_per_gas(tip.map_err(refused)?.min(cap));
         let attempt = self.sign(tx, false).await?;
-        let worst = affordable(&attempt.raw, (cover, now))? + value;
-        if balance < worst {
-            let required = worst;
+        let worst = affordable(&attempt.raw, (cover, now))?;
+        if balance < worst + value {
+            let required = worst + value;
             return self.fail(id, &Refusal::RelayerUnderfunded { balance, required });
         }
         let vouched = vouched(&self.provider, &self.config, wallet, create);
@@ -999,24 +999,16 @@ impl<P: Provider> Relayer<P> {
         self.charge_worst(id, &e).map(|()| None)
     }
 
-    /// Charge `id` unattributed at its stored worst less its value, which a landed
-    /// send to a vouched wallet cannot lose; at its whole worst once a cancel, which
-    /// sends no value, may have landed. With no receipt recorded, it fails as `Node`.
+    /// Charge `id` unattributed at its stored worst, the most its send or a cancel costs
+    /// in gas and L1 fee: a landed send to a vouched wallet loses none of the value it
+    /// fronts, and a cancel sends none. With no receipt recorded, it fails as `Node`.
     fn charge_worst(&self, id: B256, e: &Error) -> Result<(), Error> {
         let unread = Refusal::Node(format!("its receipt does not parse: {e}"));
         let (failure, detail) = encode_failure(&unread);
         let mut db = self.db();
         let db = db.transaction()?;
-        let sql = "SELECT worst, tx, cancel IS NOT NULL FROM identities WHERE id = ?1";
-        let row = |r: &Row| Ok((u256(r, 0)?, r.get::<_, String>(1)?, r.get(2)?));
-        let (worst, tx, cancelled): (_, String, bool) =
-            db.query_row(sql, [&id[..]], row)?;
-        let tx: TransactionRequest = serde_json::from_str(&tx)?;
-        let value = if cancelled {
-            U256::ZERO
-        } else {
-            tx.value.unwrap_or_default()
-        };
+        let sql = "SELECT worst FROM identities WHERE id = ?1";
+        let worst = db.query_row(sql, [&id[..]], |r| u256(r, 0))?;
         db.execute(
             "UPDATE identities SET at = unixepoch(), \
              status = iif(block IS NULL, 'failed', status), \
@@ -1024,7 +1016,7 @@ impl<P: Provider> Relayer<P> {
              detail = iif(block IS NULL, ?3, detail) WHERE id = ?1",
             params![&id[..], failure, detail],
         )?;
-        let charge = Charge::unattributed(worst.saturating_sub(value));
+        let charge = Charge::unattributed(worst);
         self.book(&db, id, Some(charge))?;
         Ok(db.commit()?)
     }

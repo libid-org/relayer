@@ -226,9 +226,10 @@ committed: it is watched, sent again and cancelled at its window's end like
 any other.
 
 A receipt that does not parse for `node_error_ticks` ticks, once
-its nonce is mined, is charged to the relayer at its send's worst cost without
-its value, which a landed send to a vouched wallet cannot lose, and its request
-fails as `Node`; until then the send is watched, sent again and cancelled as
+its nonce is mined, is charged to the relayer at the most its send or a cancel
+costs in gas and L1 fee, without the value the send fronts, which a landed send
+to a vouched wallet cannot lose and a cancel never sends, and its request fails
+as `Node`; until then the send is watched, sent again and cancelled as
 usual.
 
 A batch's deadline must cover the inclusion window and be at most `max`:

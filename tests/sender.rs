@@ -1543,7 +1543,7 @@ async fn an_unparsed_receipt_of_an_unmined_send_is_watched_and_cancelled() {
         r.tick().await.expect_err("no parse error");
     }
     assert!(matches!(r.status(id).await.unwrap().status, Status::Sent));
-    o.base_fee(send.max_fee_per_gas() * 100).await;
+    o.base_fee(send.max_fee_per_gas() * 10).await;
     o.owner.anvil_set_next_block_timestamp(late).await.unwrap();
     o.owner.evm_mine(None).await.unwrap();
     r.tick().await.expect_err("no parse error"); // its cancel's broadcast disarms
@@ -1562,10 +1562,12 @@ async fn an_unparsed_receipt_of_an_unmined_send_is_watched_and_cancelled() {
         let stats = relayer::stats::stats(&path).unwrap();
         (stats.debt, stats.spent)
     };
-    let ledger = rusqlite::Connection::open(&path).unwrap();
-    let sql = "SELECT worst FROM identities WHERE id = ?1";
-    let worst: Vec<u8> = ledger.query_row(sql, [&id[..]], |r| r.get(0)).unwrap();
-    let worst = U256::from_be_slice(&worst);
+    // The most either costs in gas, without the value the send fronts.
+    let cancel = o.tx(hashes[1]).await.inner;
+    let gas = |limit: u64, cap: u128| U256::from(limit) * U256::from(cap);
+    let worst = gas(send.gas_limit(), send.max_fee_per_gas())
+        .max(gas(cancel.gas_limit(), cancel.max_fee_per_gas()));
+    assert!(o.value > U256::ZERO);
     assert_eq!(charged(), (U256::ZERO, worst), "not the relayer's worst");
     assert_eq!(r.relay(&request).await.unwrap(), id, "not queued");
     assert_eq!(charged(), (U256::ZERO, worst), "a retry dropped the charge");
