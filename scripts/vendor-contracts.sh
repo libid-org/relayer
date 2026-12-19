@@ -14,9 +14,13 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ $# -eq 1 ]]; then
+    TREE="$(cd "$1" && pwd)" # relative to where the script runs
+    set -- "$TREE"
+fi
 cd "$ROOT"
-cargo fetch --quiet
-MANIFEST="$(cargo metadata --format-version 1 |
+cargo fetch --locked --quiet
+MANIFEST="$(cargo metadata --locked --format-version 1 |
     jq -r '.packages[] | select(.name == "libid-contracts") | .manifest_path')"
 CRATE="$(dirname "$MANIFEST")"
 CHECKOUT="$(cd "$CRATE/../.." && pwd)"
