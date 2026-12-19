@@ -365,7 +365,7 @@ impl Request {
             gas::simulate(provider, &call, late),
             cuts(provider, config, (wallet, create), parts, &executions, late),
         );
-        let before = cuts.map(|cuts| before(&cuts, &executions));
+        let before = cuts?.map(|cuts| before(&cuts, &executions));
         let (create, priced_for) = (create.is_some(), self.gas_limit);
         let refunds = refunds(&executions, config.relayer);
         let fillable = gas::fillable(&message, &authorization, refunds);
@@ -545,7 +545,8 @@ pub(crate) type Cut = (u64, u64);
 
 /// Each cut of `message`'s batch, its first `k` calls with their floors for `k` from 0
 /// to all, run in one block at `time` to its signatures, which sign only the whole
-/// batch. `None` with over [`PREFIXES`] calls, or a cut that does not run to them.
+/// batch. `None` with over [`PREFIXES`] calls, or a cut that does not run to them; a
+/// node error as `Node`.
 pub(crate) async fn cuts<P: Provider>(
     provider: &P,
     config: &Config,
@@ -553,9 +554,9 @@ pub(crate) async fn cuts<P: Provider>(
     (message, authorization): (&ExecuteMessage, &ExecuteAuthorization),
     executions: &[Execution],
     time: u64,
-) -> Option<Vec<Cut>> {
+) -> Result<Option<Vec<Cut>>, Refusal> {
     if executions.len() > PREFIXES {
-        return None;
+        return Ok(None);
     }
     let cut = |k: usize| {
         let message = ExecuteMessage {
@@ -567,16 +568,18 @@ pub(crate) async fn cuts<P: Provider>(
         Some(outer(config, wallet, create, &data, message.value))
     };
     let cuts: Option<Vec<_>> = (0..=executions.len()).map(cut).collect();
-    let cuts = cuts?;
+    let Some(cuts) = cuts else {
+        return Ok(None);
+    };
     let input = |c: &TransactionRequest| c.input().map(|i| gas::floor(i));
     let floors: Vec<_> = cuts.iter().map(|c| input(c).unwrap_or_default()).collect();
-    let runs = gas::simulate_all(provider, cuts, time).await.ok()?;
+    let runs = gas::simulate_all(provider, cuts, time).await?;
     let unsigned = IWebWallet::ExecutionNotSigned::SELECTOR;
     let ran = |r: &SimCallResult| r.status || r.return_data[..] == unsigned;
     if runs.len() != executions.len() + 1 || !runs.iter().all(ran) {
-        return None;
+        return Ok(None);
     }
-    Some(runs.iter().map(|r| r.gas_used).zip(floors).collect())
+    Ok(Some(runs.iter().map(|r| r.gas_used).zip(floors).collect()))
 }
 
 /// The gas used before each call of the batch: its cut before it, with the calldata

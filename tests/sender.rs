@@ -161,6 +161,8 @@ const SLOW: u8 = 15;
 /// Refuses the next raw transaction unsent as Nethermind does one that a pending
 /// transaction of the key holds its nonce against.
 const NOT_ALLOWED: u8 = 16;
+/// Answers `eth_simulateV1` of more than one call with an error response.
+const CUTS_DOWN: u8 = 17;
 
 const SLOWLY: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -191,6 +193,25 @@ impl Provider for Racing {
             BROKE => tx.from(Address::repeat_byte(2)),
             _ => tx,
         })
+    }
+
+    fn simulate<'req>(
+        &self,
+        payload: &'req alloy::rpc::types::simulate::SimulatePayload,
+    ) -> alloy::providers::RpcWithBlock<
+        &'req alloy::rpc::types::simulate::SimulatePayload,
+        Vec<alloy::rpc::types::simulate::SimulatedBlock<alloy::rpc::types::Block>>,
+    > {
+        let calls: usize = payload
+            .block_state_calls
+            .iter()
+            .map(|b| b.calls.len())
+            .sum();
+        if self.1.load(Ordering::Relaxed) == CUTS_DOWN && calls > 1 {
+            // A method anvil lacks: its error response.
+            return self.0.client().request("eth_simulateV0", payload).into();
+        }
+        self.0.simulate(payload)
     }
 
     fn get_balance(
@@ -1030,6 +1051,16 @@ async fn a_transaction_removed_by_evm_revert_is_sent_again() {
         "not re-charged at its new receipt"
     );
     assert!(!r.paused());
+}
+
+/// A node that fails to run a batch's cuts refuses its relay as `Node`, not as the
+/// request's gas limit.
+#[tokio::test]
+async fn a_node_error_running_the_cuts_refuses_as_the_node() {
+    let o = Onboarding::new(true).await;
+    let r = o.racing(CUTS_DOWN, "cuts-down").await;
+    let refused = r.relay(&o.request_for(&o.onboarding()).await).await;
+    assert!(matches!(refused, Err(Refusal::Node(_))), "{refused:?}");
 }
 
 /// A queued request whose cap from R falls below the pinned base fee's growth over the

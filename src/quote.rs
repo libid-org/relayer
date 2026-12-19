@@ -140,7 +140,7 @@ impl Draft {
             gas::simulate(provider, &call, late),
             cuts(provider, config, (wallet, create), parts, &executions, late),
         );
-        let sim = sim?;
+        let (sim, cuts) = (sim?, cuts?);
         // Every call ran; only the dummy signatures failed.
         let unsigned = sim.return_data[..] == IWebWallet::ExecutionNotSigned::SELECTOR;
         if !sim.status && !unsigned {
