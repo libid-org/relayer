@@ -847,7 +847,11 @@ impl<P: Provider> Relayer<P> {
             let Some(receipt) = get.map_err(read)? else {
                 continue;
             };
-            let block = receipt.block_hash.unwrap_or_default();
+            // A pending transaction's, in no block yet.
+            let (Some(block), Some(_)) = (receipt.block_hash, receipt.block_number)
+            else {
+                continue;
+            };
             let sql = "SELECT count(*) FROM identities \
                        WHERE id = ?1 AND block_hash = ?2 AND loss IS NOT NULL";
             let charged =

@@ -163,6 +163,8 @@ const SLOW: u8 = 15;
 const NOT_ALLOWED: u8 = 16;
 /// Answers `eth_simulateV1` of more than one call with an error response.
 const CUTS_DOWN: u8 = 17;
+/// Answers a receipt with no block, as for a pending transaction.
+const PENDING: u8 = 18;
 
 const SLOWLY: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -288,6 +290,15 @@ impl Provider for Racing {
             }
             if mode == DOWN && receipt {
                 return Err(alloy::transports::TransportErrorKind::custom_str("down"));
+            }
+            if mode == PENDING && receipt {
+                let mut receipt: serde_json::Value =
+                    self.0.raw_request(method, params).await?;
+                if let Some(fields) = receipt.as_object_mut() {
+                    fields.insert("blockHash".into(), serde_json::Value::Null);
+                    fields.insert("blockNumber".into(), serde_json::Value::Null);
+                }
+                return Ok(serde_json::from_value(receipt).unwrap());
             }
             if mode == L1_WEI && receipt {
                 let mut receipt: serde_json::Value =
@@ -985,6 +996,24 @@ async fn an_operator_fee_pauses_sending_until_it_is_off() {
     o.set_code(l1_block, "60206000f3").await;
     o.settle(&r, id, included).await;
     assert!(!r.paused(), "paused with the fee off");
+}
+
+/// A receipt with no block, as for a pending transaction, is not charged: its send
+/// stays in flight until a receipt in a block is read.
+#[tokio::test]
+async fn a_receipt_with_no_block_is_not_charged() {
+    let o = Onboarding::new(true).await;
+    let (r, mode) = o.armable(&db("no-block")).await;
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let id = o.queue(&r).await;
+    r.tick().await.unwrap(); // sent
+    o.owner.evm_mine(None).await.unwrap();
+    mode.store(PENDING, Ordering::Relaxed);
+    r.tick().await.unwrap();
+    let status = r.status(id).await.unwrap().status;
+    assert!(!included(&status), "charged at no block: {status:?}");
+    mode.store(0, Ordering::Relaxed);
+    o.settle(&r, id, included).await;
 }
 
 /// At a base fee of 0, a queued request whose cover no longer pays the L1 bound read at
