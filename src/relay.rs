@@ -388,11 +388,18 @@ impl<P: Provider> Relayer<P> {
         lock.push(".lock");
         let lock = PathBuf::from(lock);
         let file = File::create(&lock)?;
-        let held = |_| {
-            let held = format!("{} is held by another relayer", lock.display());
-            format!("{held}: stop it, or give this one another state.db")
-        };
-        file.try_lock().map_err(held)?;
+        match file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let held = format!("{} is held by another relayer", lock.display());
+                return Err(
+                    format!("{held}: stop it, or give this one another state.db").into(),
+                );
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("{} cannot be locked: {e}", lock.display()).into());
+            }
+            Ok(()) => {}
+        }
         let mut conn = Connection::open(db)?;
         let tables: u64 =
             conn.query_row("SELECT count(*) FROM sqlite_master", [], first)?;
