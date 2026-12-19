@@ -49,9 +49,9 @@ pub struct Settings {
     pub signer: Option<String>,
     /// The SQLite ledger.
     pub db: PathBuf,
-    /// The API's port, on every interface.
+    /// The API's port, on every IPv4 interface.
     pub port: u16,
-    /// The port of `/metrics`, on every interface.
+    /// The port of `/metrics`, on every IPv4 interface.
     pub metrics_port: u16,
     /// What bounds the API's requests.
     pub limits: Limits,

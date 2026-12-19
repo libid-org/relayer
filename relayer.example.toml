@@ -68,9 +68,9 @@ db = "relayer.db"
 tick_timeout = "30s"
 
 [http]
-# The API and /health, on every interface. RELAYER_PORT overrides it.
+# The API and /health, on every IPv4 interface. RELAYER_PORT overrides it.
 port = 8080
-# /metrics, on every interface.
+# /metrics, on every IPv4 interface.
 metrics_port = 9090
 # A request over it answers 408; past the limit, requests wait.
 request_timeout = "30s"
