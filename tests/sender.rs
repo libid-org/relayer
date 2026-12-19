@@ -1063,6 +1063,43 @@ async fn a_node_error_running_the_cuts_refuses_as_the_node() {
     assert!(matches!(refused, Err(Refusal::Node(_))), "{refused:?}");
 }
 
+/// A reorg that removes a send charged at its worst leaves the key's nonce behind the
+/// ledger with none of ours in flight: sending pauses, the tick failing, until that
+/// nonce is mined.
+#[tokio::test]
+async fn a_nonce_behind_the_ledger_with_none_in_flight_pauses_sending() {
+    let (mut o, path) = (Onboarding::new(true).await, db("behind"));
+    let (r, mode) = o.armable(&path).await;
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let id = o.queue(&r).await;
+    r.tick().await.unwrap();
+    let hash = r.status(id).await.unwrap().tx_hashes[0];
+    let raw = o.owner.get_raw_transaction_by_hash(hash).await.unwrap();
+    let snapshot = o.owner.anvil_snapshot().await.unwrap();
+    o.owner.evm_mine(None).await.unwrap(); // the send mined
+    mode.store(GARBLED, Ordering::Relaxed);
+    for _ in 1..o.config().node_error_ticks {
+        r.tick().await.expect_err("no parse error");
+    }
+    r.tick().await.unwrap(); // charged at its worst
+    let failed = r.status(id).await.unwrap().status;
+    assert!(matches!(failed, Status::Failed(_)), "{failed:?}");
+    assert!(o.owner.anvil_revert(snapshot).await.unwrap()); // the send removed
+    mode.store(0, Ordering::Relaxed);
+    let e = r.tick().await.expect_err("sending waits unpaused");
+    assert!(r.paused(), "{e}");
+    o.other_identity(1).await;
+    let refused = r.relay(&o.request_for(&o.onboarding()).await).await;
+    assert!(matches!(refused, Err(Refusal::Paused)), "{refused:?}");
+    let pool = o.owner.get_transaction_by_hash(hash).await.unwrap();
+    if pool.is_none() {
+        let _pending = o.owner.send_raw_transaction(&raw.unwrap()).await.unwrap();
+    }
+    o.owner.evm_mine(None).await.unwrap();
+    r.tick().await.unwrap();
+    assert!(!r.paused(), "paused with the nonce mined");
+}
+
 /// A queued request whose cap from R falls below the pinned base fee's growth over the
 /// window while it waits behind a send fails `RefundTooLow` unsent once that send is
 /// cancelled, and the next is sent in the same tick.

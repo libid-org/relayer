@@ -301,7 +301,9 @@ identity registry's and the escrow's addresses.
   surcharge.
 - While sending is paused, for any reason, a relay answers `503 Paused`.
   Sending resumes on its own once the key is funded, the operator fee is off,
-  or a lagging node serves our missing receipt. Another sender's transaction
+  a lagging node serves our missing receipt, or the key's nonce is mined up to
+  the ledger's. A nonce behind the ledger's with none of our sends in flight
+  also fails each tick, so `/health` answers `503`. Another sender's transaction
   on the key, pending at our nonce or mined, holds the pause until a restart,
   and start refuses while the key's nonce is past the ledger's: inspect the
   key, then start on a fresh `db`, which drops the identities' debts and the
@@ -321,9 +323,10 @@ before requests in flight finish.
 ## Known gaps
 
 - A reorg deeper than `receipt_lag_blocks` that removes a paid send after its
-  row is dropped leaves the key's nonce behind the ledger with nothing to send
-  again: sending waits for that nonce, and start refuses with nonce drift. So
-  does a reorg that removes a send charged at its worst.
+  row is dropped, or one that removes a send charged at its worst, leaves the
+  key's nonce behind the ledger with nothing to send again: sending pauses,
+  ticks fail and `/health` answers `503` until that nonce is mined, and start
+  refuses with nonce drift.
 - A reorg that removes the block a send was pinned at leaves its refund
   unread: its charge is the relayer's, unattributed, `receipt_lag_blocks`
   after its receipt.

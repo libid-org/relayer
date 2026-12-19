@@ -546,7 +546,8 @@ impl<P: Provider> Relayer<P> {
     /// then send the oldest queued one when none is in flight and the key's count at the
     /// pinned block is the stored next nonce, the next after a failed one until the tick
     /// has run [`FAILING_TICK`]. Above it a foreign nonce pauses sending;
-    /// below it ours is unmined. A balance below `min_balance` pauses sending until a
+    /// below it ours is unmined, and with none of ours in flight sending pauses, the tick
+    /// failing, until it is mined. A balance below `min_balance` pauses sending until a
     /// tick finds it funded, and an OP-stack operator fee until a tick finds it off.
     async fn step(&self) -> Result<(), Error> {
         let mut ticking = self.ticking.lock().await;
@@ -575,11 +576,12 @@ impl<P: Provider> Relayer<P> {
             self.read(&mut ticking.receipt, id, resolved, mined)?;
         }
         self.prune(&head)?;
+        let next = self.db().query_row("SELECT next FROM nonce", [], first)?;
+        let behind = mined < next && self.in_flight(mined)?.is_empty();
         let lag = self.config.receipt_lag_blocks;
-        let unexplained = missing.values().any(|at| head.number >= at + lag);
+        let unexplained = behind || missing.values().any(|at| head.number >= at + lag);
         self.unexplained.store(unexplained, Relaxed);
         ticking.missing = missing;
-        let next = self.db().query_row("SELECT next FROM nonce", [], first)?;
         if mined > next {
             self.paused.store(true, Relaxed);
         }
@@ -591,6 +593,13 @@ impl<P: Provider> Relayer<P> {
         let floor = self.config.min_balance;
         *self.balance.lock().unwrap_or_else(PoisonError::into_inner) = Some(balance);
         self.low.store(balance < floor, Relaxed);
+        if behind {
+            let behind = format!("the key's nonce {mined} is behind the ledger's {next}");
+            return Err(format!(
+                "{behind} with none of our sends in flight: sending paused until it is mined"
+            )
+            .into());
+        }
         if self.paused.load(Relaxed) || mined < next || !self.in_flight(mined)?.is_empty()
         {
             return Ok(());
@@ -724,7 +733,8 @@ impl<P: Provider> Relayer<P> {
 
     /// Whether sending paused: a foreign nonce, a balance below `min_balance`, a first
     /// send refused for a pending transaction of the key, our nonce mined with no
-    /// receipt of ours for `receipt_lag_blocks`, or an OP-stack operator fee.
+    /// receipt of ours for `receipt_lag_blocks`, the key's nonce behind the ledger's with
+    /// none of ours in flight, or an OP-stack operator fee.
     pub fn paused(&self) -> bool {
         let (low, unexplained) = (self.low.load(Relaxed), self.unexplained.load(Relaxed));
         let fee = self.operator_fee.load(Relaxed);
