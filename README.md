@@ -327,6 +327,9 @@ before requests in flight finish.
   key's nonce behind the ledger with nothing to send again: sending pauses,
   ticks fail and `/health` answers `503` until that nonce is mined, and start
   refuses with nonce drift.
+- A send whose L1 fee rises past its margined bound costs more than its
+  refund covers: a repay's debt repayment absorbs the excess, so the ledger
+  stays right but that identity's debt is understated.
 - A reorg that removes the block a send was pinned at leaves its refund
   unread: its charge is the relayer's, unattributed, `receipt_lag_blocks`
   after its receipt.
