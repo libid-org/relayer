@@ -603,8 +603,9 @@ impl<P: Provider> Relayer<P> {
         let unexplained = behind || missing.values().any(|at| head.number >= at + lag);
         self.unexplained.store(unexplained, Relaxed);
         ticking.missing = missing;
-        if mined > next {
-            self.paused.store(true, Relaxed);
+        if mined > next && !self.paused.swap(true, Relaxed) {
+            let ahead = format!("the key's nonce {mined} is past the ledger's {next}");
+            tracing::error!("{ahead}: another sender's transaction; sending paused");
         }
         let balance = self
             .provider

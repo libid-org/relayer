@@ -79,10 +79,12 @@ failed one an hour after it failed.
 [`relayer.example.toml`](relayer.example.toml) lists every key, with what it
 means. Durations are humantime (`"10s"`); wei amounts are decimal strings.
 Relative paths are read from the file's directory. Loading refuses, naming the
-setting, a zero `block_time`, `poll_interval`, `request_timeout`,
-`tick_timeout` or `concurrency_limit`, an `inclusion_window`, `quote_validity`,
-`queue_wait` or `loss_hold` not in whole seconds, a `tip_percentile` outside 50
-to 90, a `max_gas_limit` above 2^24 (EIP-7825), an `l1_margin_percent` under
+setting, an empty `supported_releases`, a zero `block_time`, `poll_interval`,
+`request_timeout`, `tick_timeout` or `concurrency_limit`, an
+`inclusion_window`, `quote_validity`, `queue_wait` or `loss_hold` not in whole
+seconds, a `tip_percentile` outside 50 to 90, an `inclusion_window` under two
+`block_time`s, a `max_cancel_fee_percent` under 1.1 × `max_fee_percent`, a
+`max_gas_limit` above 2^24 (EIP-7825), an `l1_margin_percent` under
 100, a `receipt_lag_blocks` or `node_error_ticks` of 0, a fixed `fee_params`
 with a `denominator` or `elasticity` of 0, a `session_gas_limit`
 or `repay_gas_limit` of 0 or
