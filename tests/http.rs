@@ -218,27 +218,30 @@ fn name(body: &Value) -> &str {
     body["error"]["name"].as_str().unwrap_or_default()
 }
 
-/// Quoted, relayed and included over HTTP; health, metrics and stats then count it.
+/// Quoted, relayed and included over HTTP, signed and priced as its quote's answer
+/// says; health, metrics and stats then count it.
 #[tokio::test]
 async fn an_onboarding_relayed_over_http_lands_and_is_counted() {
     let (o, path) = (Onboarding::new(true).await, db("http"));
     let s = Server::start(&o, o.config(), &path, Duration::from_millis(100)).await;
-    let request = o.request_for(&o.onboarding()).await;
-    let (code, quote) = s.call("/v1/quote", Some(wire(&request))).await;
+    let batch = |refund| Batch(o.batch(o.repay(refund)), o.value, vec![&o.k], None);
+    let draft = o.request(o.authorize(&batch(o.refund()), None).await);
+    let (code, quote) = s.call("/v1/quote", Some(wire(&draft))).await;
     assert_eq!(code, 200, "{quote}");
     assert_eq!(quote["relayer"], json!(o.relayer_address));
     assert_eq!(
         (&quote["surcharge"], &quote["debt"]),
         (&json!("0"), &json!("0"))
     );
-    assert!(
-        quote["minRefund"]
-            .as_str()
-            .unwrap()
-            .parse::<U256>()
-            .unwrap()
-            > U256::ZERO
-    );
+    let floors: Vec<u64> = serde_json::from_value(quote["callGas"].clone()).unwrap();
+    let gas_limit = quote["gasLimit"].as_u64().unwrap();
+    let price = wei(&quote, "minRefund");
+    assert!(price > U256::ZERO && wei(&quote, "maxFeePerGas") > U256::ZERO);
+    assert_eq!(wei(&quote, "l1FeeBound"), U256::ZERO);
+    assert!(quote["validUntil"].as_u64().unwrap() > o.now().await);
+    let refund = o.value + price + wei(&quote, "surcharge") + wei(&quote, "debt");
+    let signed = o.authorize(&batch(refund), Some(&floors)).await;
+    let request = o.request_at(&signed, gas_limit).await;
     let mut low = wire(&request);
     low["gasLimit"] = 50_000.into();
     let (code, low) = s.call("/v1/relay", Some(low)).await;
@@ -254,10 +257,10 @@ async fn an_onboarding_relayed_over_http_lands_and_is_counted() {
         (code, again),
         (202, json!({"id": accepted["id"], "status": "included"}))
     );
-    o.assert_onboarded(o.refund()).await;
+    o.assert_onboarded(refund).await;
 
     let stats = stats(&path).unwrap();
-    let (spent, repaid) = (cost(&o, &done).await, o.refund() - o.value);
+    let (spent, repaid) = (cost(&o, &done).await, refund - o.value);
     let shown = format!(
         "requests      included 1\n\
          pending       0\n\

@@ -764,6 +764,8 @@ async fn a_lost_send_that_no_longer_runs_is_cancelled_at_once() {
     r.tick().await.unwrap();
     let hashes = r.status(id).await.unwrap().tx_hashes;
     assert_eq!(hashes.len(), 2, "not cancelled at once");
+    let cancel = o.tx(hashes[1]).await.inner.max_fee_per_gas();
+    assert_eq!(cancel, (cap * 11).div_ceil(10), "not 1.1× the send's cap");
     o.settle(&r, id, |s| matches!(s, Status::Cancelled)).await;
 }
 
@@ -1680,8 +1682,8 @@ async fn an_unparsed_receipt_fails_charged_at_its_worst_after_its_ticks() {
 }
 
 /// Strikes count in a row per request, apart for its run and its receipt, and from
-/// zero for a request queued again: a send struck short of `node_error_ticks` and an
-/// unparsed receipt between readable ones charge nothing.
+/// zero for a request queued again: a send struck short of `node_error_ticks` and a
+/// landed send's unparsed receipt between readable ones charge nothing.
 #[tokio::test]
 async fn strikes_reset_and_count_apart() {
     let (o, path) = (Onboarding::new(true).await, db("strikes"));
@@ -1713,12 +1715,21 @@ async fn strikes_reset_and_count_apart() {
     o.set_balance(o.relayer_address, funded).await;
     r.relay(&request).await.unwrap();
     ticks(STALL, n - 1).await;
-    ticks(GARBLED, n - 1).await;
-    ticks(GARBLED, 1).await;
-    let report = r.status(id).await.unwrap();
-    assert!(matches!(report.status, Status::Sent), "{:?}", report.status);
+    o.owner.evm_mine(None).await.unwrap(); // landed; its balances unread when readable
+    let garbled = async |k: u32| {
+        mode.store(GARBLED, Ordering::Relaxed);
+        for _ in 0..k {
+            r.tick().await.expect_err("no strike");
+        }
+        mode.store(BLIND, Ordering::Relaxed);
+        r.tick().await.unwrap();
+    };
+    garbled(n - 1).await;
+    garbled(1).await;
+    let status = r.status(id).await.unwrap().status;
+    assert!(matches!(status, Status::Included { .. }), "{status:?}");
     let stats = relayer::stats::stats(&path).unwrap();
-    assert_eq!(stats.debt, U256::ZERO, "charged");
+    assert_eq!(stats.pending, 1, "charged");
 }
 
 /// A receipt that does not parse for a send not yet mined holds no charge: the send
