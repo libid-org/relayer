@@ -71,6 +71,7 @@ use crate::{
     check::{
         answered,
         decode,
+        ledger_failure,
         node,
         outer,
         refusal,
@@ -507,20 +508,20 @@ impl<P: Provider> Relayer<P> {
         deadline: u64,
         client: Option<ClientKey>,
     ) -> Result<(B256, String), Refusal> {
-        let tx = serde_json::to_string(&checked.tx).map_err(node)?;
+        let tx = serde_json::to_string(&checked.tx).map_err(ledger_failure)?;
         let mut db = self.db();
-        let db = db.transaction().map_err(node)?;
+        let db = db.transaction().map_err(ledger_failure)?;
         if let Some(stored) = admit(&db, id, checked.identity)? {
             return Ok(stored);
         }
-        let terms = terms(&db, checked.identity).map_err(node)?;
+        let terms = terms(&db, checked.identity).map_err(ledger_failure)?;
         terms.admit(checked.kind)?;
         if terms.debt > checked.owed {
             return Err(Refusal::DebtOwed { debt: terms.debt });
         }
         let now: u64 = db
             .query_row("SELECT unixepoch()", [], first)
-            .map_err(node)?;
+            .map_err(ledger_failure)?;
         let client = client.map(|c| c.to_string());
         if let Some(client) = &client {
             unheld(&db, client, checked.identity, now)?;
@@ -528,7 +529,7 @@ impl<P: Provider> Relayer<P> {
         let gas = checked.tx.gas.unwrap_or_default();
         // Counts of an earlier attempt of the same id stay spent.
         let forget = "DELETE FROM counted WHERE id = ?1";
-        db.execute(forget, [&id[..]]).map_err(node)?;
+        db.execute(forget, [&id[..]]).map_err(ledger_failure)?;
         if checked.kind.windowed() {
             let (platform, id_node) = checked.identity;
             let key = format!("{platform}:{id_node}");
@@ -538,8 +539,8 @@ impl<P: Provider> Relayer<P> {
             count(&db, id, (key, IP_GAS), limits, gas, now)?;
         }
         let row = (id, wallet, tx, deadline, client);
-        insert_queued(&db, row, checked, terms.debt).map_err(node)?;
-        db.commit().map_err(node)?;
+        insert_queued(&db, row, checked, terms.debt).map_err(ledger_failure)?;
+        db.commit().map_err(ledger_failure)?;
         Ok((id, "queued".into()))
     }
 
@@ -1381,8 +1382,8 @@ fn unheld(
     let held = db.query_row(sql, params![client, now], first::<Option<u64>>);
     let sql = "SELECT repays > 0 FROM nodes WHERE platform = ?1 AND id_node = ?2";
     let repaid = db.query_row(sql, [&platform[..], &id_node[..]], first::<bool>);
-    let repaid = repaid.optional().map_err(node)?.unwrap_or(false);
-    match held.map_err(node)?.filter(|_| !repaid) {
+    let repaid = repaid.optional().map_err(ledger_failure)?.unwrap_or(false);
+    match held.map_err(ledger_failure)?.filter(|_| !repaid) {
         Some(until) => Err(Refusal::ClientHeld { until }),
         None => Ok(()),
     }
@@ -1438,7 +1439,7 @@ fn count(
         let used = db
             .query_row(sql, at, first::<u64>)
             .optional()
-            .map_err(node)?;
+            .map_err(ledger_failure)?;
         if !w.fits(used.unwrap_or(0), gas) {
             return Err(Refusal::WindowFull { until: w.end() });
         }
@@ -1448,13 +1449,13 @@ fn count(
              window_start) DO UPDATE SET units = units + excluded.units",
             params![key, dimension, w.secs, w.start, gas],
         )
-        .map_err(node)?;
+        .map_err(ledger_failure)?;
         db.execute(
             "INSERT INTO counted (id, client_key, dimension, window_secs, window_start, \
              units) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![&id[..], key, dimension, w.secs, w.start, gas],
         )
-        .map_err(node)?;
+        .map_err(ledger_failure)?;
     }
     Ok(())
 }
@@ -1628,7 +1629,7 @@ async fn explained<P: Provider>(
 fn stored(db: &Connection, id: B256) -> Result<Option<(B256, String)>, Refusal> {
     let status = "SELECT status FROM identities WHERE id = ?1";
     let status = db.query_row(status, [&id[..]], first::<String>).optional();
-    let status = status.map_err(node)?.filter(|s| s != "failed");
+    let status = status.map_err(ledger_failure)?.filter(|s| s != "failed");
     Ok(status.map(|status| (id, status)))
 }
 
@@ -1647,7 +1648,7 @@ fn admit(
     let sql = "SELECT id, status FROM identities WHERE platform = ?1 AND id_node = ?2";
     let row = |r: &Row| Ok((b256(r, 0)?, r.get::<_, String>(1)?));
     let found = db.query_row(sql, [&platform[..], &id_node[..]], row);
-    match found.optional().map_err(node)? {
+    match found.optional().map_err(ledger_failure)? {
         Some((id, status)) if status != "failed" => Err(Refusal::IdentityBusy { id }),
         _ => Ok(None),
     }

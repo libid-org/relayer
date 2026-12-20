@@ -1108,3 +1108,17 @@ async fn a_retry_failed_unsent_keeps_the_first_attempts_gas_counted() {
         "the first attempt's gas released"
     );
 }
+
+/// A ledger that fails a write refuses the relay for now, as `503 Node`.
+#[tokio::test]
+async fn a_failing_ledger_refuses_the_relay_for_now() {
+    let o = Onboarding::new(true).await;
+    let path = db("ledger");
+    let s = Server::start(&o, o.config(), &path, Duration::from_secs(3600)).await;
+    let ledger = rusqlite::Connection::open(&path).unwrap();
+    let down = "CREATE TRIGGER down BEFORE INSERT ON identities \
+                BEGIN SELECT RAISE(FAIL, 'down'); END";
+    ledger.execute(down, []).unwrap();
+    let (code, refused) = s.relay(&o.request_for(&o.onboarding()).await).await;
+    assert_eq!((code, name(&refused)), (503, "Node"), "{refused}");
+}

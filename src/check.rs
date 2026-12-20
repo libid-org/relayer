@@ -799,6 +799,11 @@ pub(crate) fn node(e: impl Display) -> Refusal {
     Refusal::Node(e.to_string())
 }
 
+/// A ledger failure, refused as the node's and named the ledger's.
+pub(crate) fn ledger_failure(e: impl Display) -> Refusal {
+    Refusal::Node(format!("the ledger: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use alloy::rpc::json_rpc::ErrorPayload;
