@@ -784,7 +784,8 @@ async fn a_new_devices_login_at_the_head_signs_its_batch() {
 }
 
 /// A call that burns most of the run is quoted at most the whole run's gas, not its
-/// own and a quarter; a batch of over 8 calls is quoted the whole run's for each.
+/// own and a quarter; a batch of 8 calls is quoted per call, and one of over 8 the
+/// whole run's for each.
 #[tokio::test]
 async fn floors_are_at_most_the_run_and_the_run_past_8_calls() {
     let o = Onboarding::new(true).await;
@@ -820,10 +821,14 @@ async fn floors_are_at_most_the_run_and_the_run_past_8_calls() {
     let (q, run) = quoted(&b).await;
     assert_eq!(q.call_gas[1], run, "{:?}", q.call_gas);
     let empty = call(Address::repeat_byte(0x33), U256::ZERO, vec![]);
-    let mut calls = vec![empty; 7];
-    calls.push(o.repay(r));
-    let b = Batch(o.signing_in(2, calls), o.value, vec![&o.k], None);
-    let (q, run) = quoted(&b).await;
+    let batch = |empties: usize| {
+        let mut calls = vec![empty.clone(); empties];
+        calls.push(o.repay(r));
+        Batch(o.signing_in(2, calls), o.value, vec![&o.k], None)
+    };
+    let (q, run) = quoted(&batch(6)).await; // eight calls: measured on its cuts
+    assert!(q.call_gas[1] < run, "{:?}", q.call_gas);
+    let (q, run) = quoted(&batch(7)).await;
     assert_eq!(q.call_gas, vec![run; 9]);
 }
 

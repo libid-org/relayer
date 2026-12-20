@@ -1066,19 +1066,28 @@ async fn a_receipt_with_no_block_is_not_charged() {
     mode.store(PENDING, Ordering::Relaxed);
     r.tick().await.unwrap();
     let status = r.status(id).await.unwrap().status;
-    assert!(!included(&status), "charged at no block: {status:?}");
+    assert!(
+        matches!(status, Status::Sent),
+        "charged at no block: {status:?}"
+    );
     mode.store(0, Ordering::Relaxed);
     o.settle(&r, id, included).await;
 }
 
-/// A ledger start cannot open, in a directory that does not exist, is named.
+/// What start cannot open is named: the ledger's lock, in a directory that does not
+/// exist, and the ledger, where a directory stands.
 #[tokio::test]
 async fn a_ledger_start_cannot_open_is_named() {
     let o = Onboarding::new(true).await;
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-such-dir");
-    let started = Relayer::start(o.relayer.clone(), o.config(), &dir.join("x.db")).await;
-    let e = started.err().expect("started without a ledger");
-    assert!(e.to_string().contains("no-such-dir"), "{e}");
+    let missing = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-such-dir/x.db");
+    let dir = db("a-directory");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = format!("{}.lock", missing.display());
+    for (db, named) in [(&missing, lock), (&dir, dir.display().to_string())] {
+        let started = Relayer::start(o.relayer.clone(), o.config(), db).await;
+        let e = started.err().expect("started without a ledger").to_string();
+        assert!(e.starts_with(&format!("{named} cannot be opened")), "{e}");
+    }
 }
 
 /// At a base fee of 0, a queued request whose cover no longer pays the L1 bound read at
@@ -1134,7 +1143,7 @@ async fn a_max_fee_percent_under_the_window_growth_still_sends() {
     let id = o.queue(&r).await;
     let hash = o.settle(&r, id, included).await.tx_hashes[0];
     let floor = relayer::config::Eip1559::L1.grow(base, 5);
-    assert!(o.tx(hash).await.inner.max_fee_per_gas() >= floor);
+    assert_eq!(o.tx(hash).await.inner.max_fee_per_gas(), floor);
 }
 
 /// A transaction removed by `evm_revert` is sent again, the same raw transaction, its
