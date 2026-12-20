@@ -283,6 +283,10 @@ identity registry's and the escrow's addresses.
 
 ## Operate
 
+- Point `rpc_url` at one node, or at a gateway that sends and reads through
+  the same one. The relayer reads the key's nonce, receipts and balances across
+  calls and trusts each answer; a gateway that spreads calls over nodes that
+  disagree is not supported.
 - Put a proxy in front of the relayer (Cloudflare, an AWS load balancer)
   that buffers whole request headers and bodies, closes idle connections,
   and limits connections and requests per IP. The relayer sets no header
@@ -338,6 +342,10 @@ before requests in flight finish.
 - A reorg that removes the block a send was pinned at leaves its refund
   unread: its charge is the relayer's, unattributed, `receipt_lag_blocks`
   after its receipt.
+- A first send the pool refuses is undone when the node then has no such
+  hash. Behind a gateway that sends it to several nodes and answers one's
+  refusal, another may hold it: it mines anyway, the key's nonce passes the
+  ledger's, sending pauses and start refuses with nonce drift.
 
 ## Build
 
