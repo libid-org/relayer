@@ -349,7 +349,18 @@ before requests in flight finish.
   stays right but that identity's debt is understated.
 - A reorg that removes the block a send was pinned at leaves its refund
   unread: its charge is the relayer's, unattributed, `receipt_lag_blocks`
-  after its receipt.
+  after its receipt. One that mines a send in one block with the key's next
+  counts both sends' costs and refunds in the first one's charge: a paid send
+  whose next one reverts there is charged to its identity as unpaid.
+- A reorg that moves a charged send to another block keeps the charge of its
+  first block: a batch that reverts in its new block stays booked as
+  refunded.
+- A send that lands with the OP-stack operator fee on, after a tick found it
+  off, pays that fee too, which its charge leaves out: its refund reads short
+  by the fee, and the send is charged to its identity as unpaid.
+- On an OP-stack chain, a receipt the node serves without `l1Fee` is read as
+  an L1 fee of 0: its refund reads short by the real L1 fee, and the send is
+  charged to its identity as unpaid.
 - A send whose pinned block the node no longer holds state for when its
   balances are read, its cancel slow to land or the relayer down longer than
   the node keeps state, is charged to the relayer, unattributed,
