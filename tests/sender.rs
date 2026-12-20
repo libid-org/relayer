@@ -15,7 +15,11 @@ use relayer::relay::Stop;
 
 impl Onboarding {
     /// The onboarding relayed, signed to expire `secs` after the latest block.
-    async fn onboard(&self, r: &Rel, secs: u64) -> Result<B256, Refusal> {
+    async fn onboard(
+        &self,
+        r: &Relayer<impl Provider>,
+        secs: u64,
+    ) -> Result<B256, Refusal> {
         let (now, calls) = (self.now().await, encode_executions(&self.onboarding()));
         let data = self.sign_until(calls, self.value, now, now + secs);
         r.relay(&self.request(data)).await
@@ -184,6 +188,10 @@ const CUTS_DOWN: u8 = 17;
 const PENDING: u8 = 18;
 /// Answers no receipt, as after a reorg that took its block back.
 const GONE: u8 = 19;
+/// Mines a block [`AGES`] later, then refuses the next raw transaction unsent as
+/// oversized.
+const AGED: u8 = 20;
+const AGES: u64 = 20;
 
 const SLOWLY: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -359,12 +367,18 @@ impl Provider for Racing {
                 self.1.store(SLOW, Ordering::Relaxed);
                 tokio::time::sleep(SLOWLY).await;
             }
+            if mode == AGED {
+                let latest = self.0.get_block_by_number(Default::default()).await?;
+                let at = latest.unwrap().header.timestamp + AGES;
+                self.0.anvil_set_next_block_timestamp(at).await?;
+                self.0.evm_mine(None).await?;
+            }
             if mode == NOT_ALLOWED {
                 let refused = r#"{"code": -32010, "message": "ReplacementNotAllowed"}"#;
                 let refused = serde_json::from_str(refused).unwrap();
                 return Err(alloy::transports::RpcError::ErrorResp(refused));
             }
-            if mode == OVERSIZED || mode == SLOW {
+            if [OVERSIZED, SLOW, AGED].contains(&mode) {
                 let refused = r#"{"code": -32000, "message": "OversizedData"}"#;
                 let refused = serde_json::from_str(refused).unwrap();
                 return Err(alloy::transports::RpcError::ErrorResp(refused));
@@ -1407,6 +1421,28 @@ async fn a_tick_of_failing_sends_ends_with_the_rest_queued() {
     let failed = |s: &Status| matches!(s, Status::Failed(Refusal::Node(_)));
     assert!(statuses[..2].iter().all(failed), "{statuses:?}");
     assert!(matches!(statuses[2], Status::Queued), "{statuses:?}");
+}
+
+/// A send after a failed one in the same tick is checked at the head then: one whose
+/// deadline no longer covers the window from it is not sent.
+#[tokio::test]
+async fn a_send_after_a_failed_one_is_checked_at_the_head_then() {
+    let mut o = Onboarding::new(true).await;
+    let (r, mode) = o.armable(&db("aged")).await;
+    let failing = o.queue(&r).await;
+    o.other_identity(1).await;
+    let window = o.config().inclusion_window.as_secs();
+    let next = o.onboard(&r, window + AGES / 2).await.unwrap();
+    mode.store(AGED, Ordering::Relaxed);
+    r.tick().await.unwrap();
+    let failed = r.status(failing).await.unwrap().status;
+    assert!(
+        matches!(failed, Status::Failed(Refusal::Node(_))),
+        "{failed:?}"
+    );
+    let next = r.status(next).await.unwrap();
+    let expired = matches!(next.status, Status::Failed(Refusal::Expired));
+    assert!(expired && next.tx_hashes.is_empty(), "{:?}", next.status);
 }
 
 /// A first send the node refuses for now holds the queue unsent; refused for

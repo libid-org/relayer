@@ -555,15 +555,16 @@ impl<P: Provider> Relayer<P> {
     /// Resolve or rebroadcast each request in flight, read again each landed one left
     /// uncharged, in flight again when its receipt is gone, drop the rows that are done,
     /// then send the oldest queued one when none is in flight and the key's count at the
-    /// pinned block is the stored next nonce, the next after a failed one until the tick
-    /// has run [`FAILING_TICK`]. Above it a foreign nonce pauses sending;
-    /// below it ours is unmined, and with none of ours in flight sending pauses, the tick
-    /// failing, until it is mined. A balance below `min_balance` pauses sending until a
-    /// tick finds it funded, and an OP-stack operator fee until a tick finds it off.
+    /// pinned block is the stored next nonce, and after a failed one the next at a head
+    /// read again, until the tick has run [`FAILING_TICK`]. Above it a foreign nonce
+    /// pauses sending; below it ours is unmined, and with none of ours in flight sending
+    /// pauses, the tick failing, until it is mined. A balance below `min_balance` pauses
+    /// sending until a tick finds it funded, and an OP-stack operator fee until a tick
+    /// finds it off.
     async fn step(&self) -> Result<(), Error> {
         let mut ticking = self.ticking.lock().await;
         let started = tokio::time::Instant::now();
-        let head = gas::head(&self.provider, &self.config)
+        let mut head = gas::head(&self.provider, &self.config)
             .await
             .map_err(refused)?;
         let relayer = self.config.relayer;
@@ -655,6 +656,9 @@ impl<P: Provider> Relayer<P> {
             if !failed || started.elapsed() >= FAILING_TICK {
                 break;
             }
+            head = gas::head(&self.provider, &self.config)
+                .await
+                .map_err(refused)?;
         }
         Ok(())
     }
