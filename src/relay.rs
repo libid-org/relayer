@@ -774,7 +774,7 @@ impl<P: Provider> Relayer<P> {
 
     /// How long the oldest queued or sent request has stood so, in seconds.
     pub fn oldest_in_flight(&self) -> Result<Option<u64>, Error> {
-        let sql = "SELECT unixepoch() - min(at) FROM identities \
+        let sql = "SELECT max(0, unixepoch() - min(at)) FROM identities \
                    WHERE status IN ('queued', 'sent')";
         Ok(self.db().query_row(sql, [], first)?)
     }

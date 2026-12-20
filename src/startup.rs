@@ -67,7 +67,8 @@ pub async fn run(
     let spec = signer.ok_or("no key: set RELAYER_SIGNER, or [key] signer")?;
     // Its error may quote the spec.
     let source = SignerSource::from_spec(&spec).map_err(|_| {
-        "the signer is neither a 64-hex-digit key nor an AWS KMS key id: fix RELAYER_SIGNER"
+        "the signer is neither a 64-hex-digit key nor an AWS KMS key id: fix RELAYER_SIGNER \
+         or [key] signer"
     })?;
     tracing::info!("signing with {}", source.describe());
     let signer = source.build_managed(Some(config.chain_id)).await?;
