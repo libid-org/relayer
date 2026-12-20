@@ -117,6 +117,8 @@ the RPC URL's scheme, host and port only.
 - the node's chain id differs from `[chain] chain_id`, or a `network_file`'s;
 - on an OP-stack chain, or with `fee_params = "header"`, `block_time` is more
   than 25% off the chain's mean block time over the last 10 seconds of blocks;
+- the node does not serve `eth_simulateV1` of two calls in one block at a set
+  time, as every request runs it;
 - the signer's address differs from `[key] address` (a KMS key included);
 - the factory has no code;
 - the factory has published no release;

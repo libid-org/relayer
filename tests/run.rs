@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+use alloy::rpc::types::simulate::SimBlock;
 use relayer::{
     config::FeeParams,
     settings::Settings,
@@ -243,6 +244,45 @@ async fn each_startup_check_refuses_or_warns_with_its_hint() {
     };
     let none = check(&o.relayer, &capped, o.relayer_address).await.unwrap();
     assert!(none.is_empty(), "{none:?}");
+    let timed =
+        |b: &SimBlock| b.block_overrides.as_ref().is_some_and(|o| o.time.is_some());
+    let lacking: [(Refuses, &str); 3] = [
+        (|_| true, "eth_simulateV1"),
+        (|b| b.calls.len() > 1, "two calls in a simulated block"),
+        (timed, "a simulated block's time"),
+    ];
+    for (refuses, lacking) in lacking {
+        let unsimulating = Unsimulating(o.relayer.clone(), refuses);
+        let e = check(&unsimulating, &capped, o.relayer_address).await;
+        let e = e.expect_err(&format!("started on a node without {lacking}"));
+        assert!(e.to_string().contains("eth_simulateV1"), "{e}");
+    }
+}
+
+/// Which simulated blocks a node refuses.
+type Refuses = fn(&SimBlock) -> bool;
+
+/// A node that answers `eth_simulateV1` with an error response when it refuses a block.
+struct Unsimulating(DynProvider, Refuses);
+
+impl Provider for Unsimulating {
+    fn root(&self) -> &alloy::providers::RootProvider {
+        self.0.root()
+    }
+
+    fn simulate<'req>(
+        &self,
+        payload: &'req alloy::rpc::types::simulate::SimulatePayload,
+    ) -> alloy::providers::RpcWithBlock<
+        &'req alloy::rpc::types::simulate::SimulatePayload,
+        Vec<alloy::rpc::types::simulate::SimulatedBlock<alloy::rpc::types::Block>>,
+    > {
+        if !payload.block_state_calls.iter().any(self.1) {
+            return self.0.simulate(payload);
+        }
+        // A method anvil lacks: its error response.
+        self.0.client().request("eth_simulateV0", payload).into()
+    }
 }
 
 /// A binary's exit: its file, its environment, its arguments and its hint; none when

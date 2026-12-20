@@ -17,6 +17,7 @@ use alloy::{
         Provider,
         ProviderBuilder,
     },
+    rpc::types::TransactionRequest,
     transports::http::reqwest,
 };
 use libid_contracts::bindings::wallet::{
@@ -27,6 +28,7 @@ use libid_signer::SignerSource;
 use tokio::net::TcpListener;
 
 use crate::{
+    check::Refusal,
     config::{
         Config,
         FeeParams,
@@ -94,8 +96,8 @@ pub async fn run(
 
 /// The chain `provider` reads is the one `config` names, for the key at `signer`,
 /// refusing what waiting does not cure: the chain id and block time, the signer's
-/// address, the factory's code, a published release, the addresses it names, its
-/// EntryPoint, and a readable operator fee. What the running relayer serves through,
+/// address, `eth_simulateV1`, the factory's code, a published release, the addresses it
+/// names, its EntryPoint, and a readable operator fee. What the running relayer serves through,
 /// pausing or refusing requests, it returns as warnings: the latest release outside
 /// `supported_releases`, a balance under `min_balance`, and the operator fee on.
 pub async fn check<P: Provider>(
@@ -112,6 +114,7 @@ pub async fn check<P: Provider>(
         ));
     }
     block_time(provider, config).await?;
+    simulates(provider, config).await?;
     if signer != config.relayer {
         let at = config.relayer;
         return fail(format!(
@@ -170,6 +173,30 @@ pub async fn check<P: Provider>(
     }
     warnings.extend(operator_fee(provider, config).await?);
     Ok(warnings)
+}
+
+/// `eth_simulateV1` as every request's cuts run it: two calls in one block after the
+/// latest, at a set time.
+async fn simulates<P: Provider>(provider: &P, config: &Config) -> Result<(), Error> {
+    let call = TransactionRequest::default()
+        .from(config.relayer)
+        .to(config.relayer);
+    let ran = async {
+        let latest = gas::latest(provider).await?.timestamp;
+        let time = latest + config.inclusion_window.as_secs();
+        gas::simulate_all(provider, vec![call.clone(), call], time).await
+    };
+    let e = match ran.await {
+        Ok(runs) if runs.len() == 2 => return Ok(()),
+        Ok(runs) => format!("it ran {} of two calls", runs.len()),
+        Err(Refusal::Node(e)) => e,
+        Err(e) => format!("{e:?}"),
+    };
+    Err(format!(
+        "the node's eth_simulateV1 of two calls in one block at a set time, which every \
+         request runs, failed ({e}): point rpc_url at a node that serves it"
+    )
+    .into())
 }
 
 /// `block_time` within 25% of the chain's mean over the blocks of the last
