@@ -1198,12 +1198,15 @@ impl<P: Provider> Relayer<P> {
     fn uncommit(&self, a: &Attempt) -> Result<(), Error> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        tx.execute(
+        let undone = tx.execute(
             "UPDATE identities SET status = 'queued', nonce = NULL, send = NULL, \
              hashes = NULL, signed_at = NULL, pinned = NULL, worst = NULL \
              WHERE hashes = ?1",
             [&a.hash[..]],
         )?;
+        if undone != 1 {
+            return Err(format!("no row holds send {}", a.hash).into());
+        }
         tx.execute("UPDATE nonce SET next = ?1 WHERE next = ?1 + 1", [a.nonce])?;
         Ok(tx.commit()?)
     }

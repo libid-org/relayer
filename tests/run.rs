@@ -86,15 +86,28 @@ fn the_example_loads_with_its_overrides() {
         .contains("sponsor_onboarding is true on chain 1"));
     assert!(s.db.ends_with("relayer.db") && s.db.is_absolute());
     assert_eq!(s.config.max_value, None);
-    let unset = load(&EXAMPLE.replace("tick_timeout = \"30s\"", ""), &|_| None);
-    assert_eq!(unset.unwrap().config.tick_timeout, Duration::from_secs(30));
     let waits = load(
         &EXAMPLE.replace("queue_wait = \"60s\"", "queue_wait = \"90s\""),
         &|_| None,
     );
     assert_eq!(waits.unwrap().config.queue_wait, Duration::from_secs(90));
-    let unset = load(&EXAMPLE.replace("queue_wait = \"60s\"", ""), &|_| None);
-    assert_eq!(unset.unwrap().config.queue_wait, Duration::from_secs(60));
+    // Each optional key the example sets is at its default.
+    let defaults = [
+        "queue_wait = \"60s\"",
+        "fee_percent = 10",
+        "tick_timeout = \"30s\"",
+        "per_node_gas = \"2M/1h,15M/24h\"",
+        "session_gas_limit = 1000000",
+        "repay_gas_limit = 300000",
+        "loss_hold = \"24h\"",
+    ];
+    let unset = defaults.iter().fold(EXAMPLE.to_string(), |text, line| {
+        assert!(text.contains(&format!("\n{line}\n")), "{line}");
+        text.replace(&format!("\n{line}\n"), "\n")
+    });
+    let (unset, set) = (load(&unset, &|_| None), load(EXAMPLE, &|_| None));
+    let (unset, set) = (unset.unwrap().config, set.unwrap().config);
+    assert_eq!(format!("{unset:?}"), format!("{set:?}"));
     let capped = EXAMPLE.replace("# max_value", "max_value");
     let max = load(&capped, &|_| None).unwrap().config.max_value;
     assert_eq!(max, Some(U256::from(10u64.pow(16))));
