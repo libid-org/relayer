@@ -1132,7 +1132,8 @@ impl<P: Provider> Relayer<P> {
     }
 
     /// Broadcast `a` unless the node has it. With `run`, a send's deadline and window
-    /// end, false when a send no longer runs at `head`, to cancel at once. A first send
+    /// end, false when a send no longer runs at `head` or the node refuses its run for
+    /// good ([`deterministic`]), to cancel at once. A first send
     /// the node's pool refuses, naming why ([`pool_refused`]), is uncommitted and queued
     /// again: pausing sending when a pending transaction of the key holds its nonce, and
     /// otherwise [`Refused`]. On any other error it stays committed, to be watched.
@@ -1152,7 +1153,7 @@ impl<P: Provider> Relayer<P> {
         }
         if let Some((deadline, late)) = run {
             match self.runs(&a.raw, deadline, head, late).await {
-                Err(Refusal::Node(e)) => return Err(e.into()),
+                Err(Refusal::Node(e)) if !deterministic(&e) => return Err(e.into()),
                 Err(_) => return Ok(false),
                 Ok(()) => {}
             }

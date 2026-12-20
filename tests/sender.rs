@@ -769,6 +769,24 @@ async fn a_lost_send_that_no_longer_runs_is_cancelled_at_once() {
     o.settle(&r, id, |s| matches!(s, Status::Cancelled)).await;
 }
 
+/// A lost send whose run the node refuses for good, as with no funds, is cancelled at
+/// once, not held as each tick's error until its window ends.
+#[tokio::test]
+async fn a_lost_send_whose_run_the_node_refuses_for_good_is_cancelled_at_once() {
+    let o = Onboarding::new(true).await;
+    let (r, mode) = o.armable(&db("lost-broke")).await;
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let id = o.queue(&r).await;
+    r.tick().await.unwrap();
+    let sent = r.status(id).await.unwrap().tx_hashes[0];
+    o.owner.anvil_drop_transaction(sent).await.unwrap();
+    o.owner.evm_mine(None).await.unwrap();
+    mode.store(BROKE, Ordering::Relaxed);
+    r.tick().await.unwrap();
+    let hashes = r.status(id).await.unwrap().tx_hashes;
+    assert_eq!(hashes.len(), 2, "not cancelled at once");
+}
+
 /// A landed cancel whose balances are unread is pending, then charged once they read.
 #[tokio::test]
 async fn a_cancel_is_pending_until_its_balances_are_read() {

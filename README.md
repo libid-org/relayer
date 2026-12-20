@@ -246,7 +246,9 @@ the latest block's time plus `inclusion_window`, `quote_validity`,
 `DeadlineTooFar` (`args.max`). A queued request is sent while its deadline
 covers the window. A send is sent again until its window ends, never past
 its deadline: a send in flight at a restart, or one a reorg removed, has
-one window from when it is first watched again.
+one window from when it is first watched again. One the node no longer
+holds is run again first, and cancelled at once when its run reverts or the
+node refuses it for good, as for a first send.
 
 A refusal is `{"error": {"name", "message", "args"?, "contract"?}}`:
 
