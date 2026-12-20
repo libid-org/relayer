@@ -7,8 +7,9 @@
 
 [chain]
 # The node's JSON-RPC endpoint: one node, or a gateway that sends and reads through
-# the same one. Prefer RELAYER_RPC_URL when it carries an API key; logs show only its
-# scheme, host and port.
+# the same one, keeping state back to the oldest send in flight (an archive node).
+# Prefer RELAYER_RPC_URL when it carries an API key; logs show only its scheme, host
+# and port.
 rpc_url = "https://sepolia.base.org"
 chain_id = 84532
 # Optional: a chain-configurations network file, whose chain_id must equal the one
