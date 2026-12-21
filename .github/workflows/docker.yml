@@ -7,7 +7,7 @@ name: Docker
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, ci/ghcr-publish]
     tags: ["v*.*.*"]
   workflow_dispatch:
 
