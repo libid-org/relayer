@@ -15,7 +15,8 @@ rpc_url = "https://sepolia.base.org"
 # (`anvil --fork-url <rpc_url>`) that serve only the simulations, the one in use as
 # it is. Once it is older than simulate_max_age, the other is reset to the node's
 # head in the background and takes over, so simulated state may be that much (plus
-# a reset) old. Sends and every other read stay on rpc_url.
+# a reset) old; but after one of its relays is mined, a simulation waits for a fork
+# that has its block. Sends and every other read stay on rpc_url.
 # simulate_urls = ["http://127.0.0.1:8545", "http://127.0.0.1:8546"]
 # simulate_max_age = "5s"
 chain_id = 84532

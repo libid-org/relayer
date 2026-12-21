@@ -113,7 +113,12 @@ async fn chain_and_balance(p: &DynProvider, time: Option<u64>) -> (u64, U256) {
     (word(0).to::<u64>(), word(1))
 }
 
-async fn pay(p: &DynProvider, wei: u64) {
+/// A transfer to `TO` on the node, around the layer, as by someone else.
+async fn pay(f: &Forked, wei: u64) {
+    let key = PrivateKeySigner::from(f.node.keys()[2].clone());
+    let p = ProviderBuilder::new()
+        .wallet(key)
+        .connect_http(f.node.endpoint_url());
     let sent = TransactionRequest::default().to(TO).value(U256::from(wei));
     let receipt = p.send_transaction(sent).await.unwrap().get_receipt().await;
     assert!(receipt.unwrap().status(), "sent on the node");
@@ -138,7 +143,7 @@ async fn only_eth_simulate_goes_to_a_fork_the_first_after_the_initial_refresh() 
         f.node.chain_id(),
         "read on the node"
     );
-    pay(&f.p, 5).await;
+    pay(&f, 5).await;
     assert_eq!(f.layer.refreshes(), 0, "nothing simulated yet");
     let ran = chain_and_balance(&f.p, None).await;
     assert_eq!(ran, (FORK_CHAIN, U256::from(5)));
@@ -153,7 +158,7 @@ async fn a_fork_is_used_as_it_is_and_refreshed_in_the_background_once_too_old() 
     let max_age = Duration::from_millis(500);
     let f = forked(Anvil::new().spawn(), 0, max_age);
     assert_eq!(chain_and_balance(&f.p, None).await.1, U256::ZERO);
-    pay(&f.p, 5).await;
+    pay(&f, 5).await;
     for _ in 0..3 {
         assert_eq!(
             chain_and_balance(&f.p, None).await.1,
@@ -231,4 +236,94 @@ async fn an_onboarding_lands_with_its_simulations_on_the_forks() {
     o.send(&o.request_at(&data, q.gas_limit).await).await;
     o.assert_onboarded(o.refund()).await;
     assert!(layer.refreshes() >= 1);
+}
+
+/// `o` with its relayer simulating on two forks of its node, kept `max_age`.
+fn on_forks(
+    o: &mut Onboarding,
+    max_age: Duration,
+) -> (SimulateLayer, [AnvilInstance; 2]) {
+    let forks = [(); 2].map(|_| Anvil::new().fork(o._anvil.endpoint()).spawn());
+    let layer = SimulateLayer::new(
+        reqwest::Client::new(),
+        o._anvil.endpoint_url(),
+        [forks[0].endpoint_url(), forks[1].endpoint_url()],
+        max_age,
+    );
+    let client = ClientBuilder::default()
+        .layer(layer.clone())
+        .transport(Http::new(o._anvil.endpoint_url()), true);
+    client.set_poll_interval(Duration::from_millis(10));
+    let key = PrivateKeySigner::from(o._anvil.keys()[1].clone());
+    o.relayer = ProviderBuilder::new()
+        .wallet(key)
+        .connect_client(client)
+        .erased();
+    (layer, forks)
+}
+
+/// A batch that depends on a relay mined after the fork's block: the relayer read its
+/// receipt, so the batch is simulated on a fork at or after it, quotes as on the node,
+/// and lands; one refresh, which the quote waited for.
+#[tokio::test]
+async fn a_batch_after_a_mined_relay_is_simulated_on_a_fork_that_has_it() {
+    let mut o = Onboarding::new(true).await;
+    let (layer, _forks) = on_forks(&mut o, Duration::from_secs(60));
+    let config = o.config();
+    let b = Batch(o.onboarding(), o.value, vec![&o.k], None);
+    let draft = Draft {
+        wallet: o.wallet,
+        create: o.path().await,
+        data: o.authorize(&b, None).await,
+    };
+    let q = draft
+        .quote_with(&o.relayer, &config, owing_nothing)
+        .await
+        .unwrap();
+    let data = o.authorize(&b, Some(&q.call_gas)).await;
+    o.send(&o.request_at(&data, q.gas_limit).await).await;
+    o.assert_onboarded(o.refund()).await;
+    assert_eq!(
+        layer.refreshes(),
+        1,
+        "the initial one, before the onboarding"
+    );
+
+    let k = PrivateKeySigner::random();
+    let refund = o.repay(o.value + U256::from(CLAIMED / 100));
+    let b = Batch(
+        vec![o.login(&key_of(&k), 2), refund],
+        o.value,
+        vec![&k],
+        None,
+    );
+    let draft = Draft {
+        wallet: o.wallet,
+        create: None,
+        data: o.authorize(&b, None).await,
+    };
+    let forked = draft
+        .quote_with(&o.relayer, &config, owing_nothing)
+        .await
+        .unwrap();
+    assert_eq!(layer.refreshes(), 2, "waited for one refresh");
+    let key = PrivateKeySigner::from(o._anvil.keys()[1].clone());
+    let node = ProviderBuilder::new()
+        .wallet(key)
+        .connect_http(o._anvil.endpoint_url())
+        .erased();
+    let on_node = draft
+        .quote_with(&node, &config, owing_nothing)
+        .await
+        .unwrap();
+    assert_eq!(
+        (forked.gas_limit, &forked.call_gas),
+        (on_node.gas_limit, &on_node.call_gas),
+        "quoted as on the node"
+    );
+    let data = o.authorize(&b, Some(&forked.call_gas)).await;
+    assert!(o
+        .send(&o.request_at(&data, forked.gas_limit).await)
+        .await
+        .status());
 }
