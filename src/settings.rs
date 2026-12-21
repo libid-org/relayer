@@ -1,5 +1,5 @@
 //! The relayer's TOML file: one chain's [`Config`], its node and key, its state and how
-//! it serves. `RELAYER_RPC_URL`, `RELAYER_SIMULATE_URL`, `RELAYER_SIGNER` and `RELAYER_PORT`
+//! it serves. `RELAYER_RPC_URL`, `RELAYER_SIMULATE_URLS`, `RELAYER_SIGNER` and `RELAYER_PORT`
 //! override the file; relative paths are read from the file's directory.
 
 use std::{
@@ -38,6 +38,9 @@ use crate::{
     relay::Error,
 };
 
+/// How old the simulation fork in use may get before it is refreshed.
+const SIMULATE_MAX_AGE: Duration = Duration::from_secs(5);
+
 /// A loaded file, with the environment's overrides. Holds the signer spec, so it has
 /// no `Debug`.
 pub struct Settings {
@@ -45,8 +48,9 @@ pub struct Settings {
     pub config: Config,
     /// The node's JSON-RPC endpoint.
     pub rpc_url: Option<String>,
-    /// An anvil fork of the node that serves its `eth_simulateV1`.
-    pub simulate_url: Option<String>,
+    /// Two anvil forks of the node that serve its `eth_simulateV1`, and the age at
+    /// which the one in use is refreshed.
+    pub simulate: Option<([String; 2], Duration)>,
     /// The key, for `libid-signer`: a hex key or an AWS KMS key id.
     pub signer: Option<String>,
     /// The SQLite ledger.
@@ -77,7 +81,9 @@ struct File {
 #[serde(deny_unknown_fields)]
 struct Chain {
     rpc_url: Option<String>,
-    simulate_url: Option<String>,
+    simulate_urls: Option<Vec<String>>,
+    #[serde(default, with = "humantime_serde")]
+    simulate_max_age: Option<Duration>,
     chain_id: u64,
     network_file: Option<PathBuf>,
     #[serde(with = "humantime_serde")]
@@ -287,16 +293,27 @@ impl Settings {
                 "[chain] rpc_url is empty: set it, or drop it for RELAYER_RPC_URL".into(),
             );
         }
-        let simulate_url = env("RELAYER_SIMULATE_URL");
-        if simulate_url.as_deref() == Some("") {
-            return Err(
-                "RELAYER_SIMULATE_URL is empty: set it, or unset it for [chain] simulate_url"
-                    .into(),
-            );
-        }
-        if chain.simulate_url.as_deref() == Some("") {
-            return Err("[chain] simulate_url is empty: set it, or drop it".into());
-        }
+        let simulate_urls = match env("RELAYER_SIMULATE_URLS") {
+            Some(urls) => Some(urls.split(',').map(|u| u.trim().to_owned()).collect()),
+            None => chain.simulate_urls,
+        };
+        let simulate = match simulate_urls {
+            None => None,
+            Some(urls) => match <[String; 2]>::try_from(urls) {
+                Ok(urls) if urls.iter().all(|u| !u.is_empty()) => {
+                    let max_age = chain.simulate_max_age.unwrap_or(SIMULATE_MAX_AGE);
+                    if max_age.is_zero() {
+                        return Err("[chain] simulate_max_age is 0".into());
+                    }
+                    Some((urls, max_age))
+                }
+                _ => {
+                    return Err("simulate_urls takes two fork URLs, neither empty: set \
+                                [chain] simulate_urls or RELAYER_SIMULATE_URLS"
+                        .into());
+                }
+            },
+        };
         let signer = env("RELAYER_SIGNER");
         if signer.as_deref() == Some("") {
             return Err(
@@ -341,7 +358,7 @@ impl Settings {
         Ok(Self {
             config,
             rpc_url: rpc_url.or(chain.rpc_url),
-            simulate_url: simulate_url.or(chain.simulate_url),
+            simulate,
             signer: signer.or(key.signer),
             db: base.join(state.db),
             port,

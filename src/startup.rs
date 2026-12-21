@@ -65,7 +65,7 @@ pub async fn run(
     let Settings {
         config,
         rpc_url,
-        simulate_url,
+        simulate,
         signer,
         db,
         port,
@@ -87,10 +87,11 @@ pub async fn run(
         .build()?;
     let node = Http::with_client(http.clone(), rpc_url.parse()?);
     let local = node.guess_local();
-    let client = match simulate_url {
-        Some(url) => {
-            tracing::info!("eth_simulateV1 goes to the fork at simulate_url");
-            let layer = SimulateLayer::new(http, url.parse()?);
+    let client = match simulate {
+        Some(([a, b], max_age)) => {
+            tracing::info!("eth_simulateV1 goes to the forks at simulate_urls");
+            let forks = [a.parse()?, b.parse()?];
+            let layer = SimulateLayer::new(http, rpc_url.parse()?, forks, max_age);
             ClientBuilder::default().layer(layer).transport(node, local)
         }
         None => ClientBuilder::default().transport(node, local),
@@ -212,8 +213,8 @@ async fn simulates<P: Provider>(provider: &P, config: &Config) -> Result<(), Err
     };
     Err(format!(
         "the node's eth_simulateV1 of two calls in one block at a set time, which every \
-         request runs, failed ({e}): point rpc_url at a node that serves it, or simulate_url at \
-         an anvil fork of it"
+         request runs, failed ({e}): point rpc_url at a node that serves it, or simulate_urls at \
+         two anvil forks of it"
     )
     .into())
 }

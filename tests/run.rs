@@ -45,7 +45,7 @@ fn the_example_loads_with_its_overrides() {
     };
     let port = |value: &'static str| {
         move |n: &str| {
-            (!matches!(n, "RELAYER_RPC_URL" | "RELAYER_SIMULATE_URL"))
+            (!matches!(n, "RELAYER_RPC_URL" | "RELAYER_SIMULATE_URLS"))
                 .then(|| value.into())
         }
     };
@@ -57,10 +57,22 @@ fn the_example_loads_with_its_overrides() {
         (s.rpc_url.unwrap(), s.signer.unwrap()),
         (url.into(), "7".into())
     );
-    assert_eq!(s.simulate_url, None, "no fork unless set");
-    let fork = |n: &str| (n == "RELAYER_SIMULATE_URL").then(|| "http://fork:8545".into());
-    let forked = load(EXAMPLE, &fork).unwrap().simulate_url;
-    assert_eq!(forked.as_deref(), Some("http://fork:8545"));
+    assert!(s.simulate.is_none(), "no forks unless set");
+    let forks =
+        |n: &str| (n == "RELAYER_SIMULATE_URLS").then(|| "http://a:1, http://b:2".into());
+    let (urls, age) = load(EXAMPLE, &forks).unwrap().simulate.unwrap();
+    assert_eq!(
+        (urls, age),
+        (
+            ["http://a:1".into(), "http://b:2".into()],
+            Duration::from_secs(5)
+        )
+    );
+    let aged = EXAMPLE
+        .replace("# simulate_urls", "simulate_urls")
+        .replace("# simulate_max_age = \"5s\"", "simulate_max_age = \"2s\"");
+    let (_, age) = load(&aged, &|_| None).unwrap().simulate.unwrap();
+    assert_eq!(age, Duration::from_secs(2));
     assert_eq!(
         (s.port, s.metrics_port, s.config.chain_id),
         (7, 9090, 84532)
@@ -154,8 +166,8 @@ fn settings_it_cannot_run_with_are_refused() {
         ("", "", "RELAYER_PORT", "RELAYER_PORT 9090 is [http] metrics_port"),
         ("", "", "RELAYER_SIGNER", "RELAYER_SIGNER is empty"),
         ("", "", "RELAYER_RPC_URL", "RELAYER_RPC_URL is empty"),
-        ("", "", "RELAYER_SIMULATE_URL", "RELAYER_SIMULATE_URL is empty"),
-        ("# simulate_url = \"http://127.0.0.1:8545\"", "simulate_url = \"\"", "", "[chain] simulate_url is empty"),
+        ("", "", "RELAYER_SIMULATE_URLS", "simulate_urls takes two fork URLs"),
+        ("# simulate_urls = [\"http://127.0.0.1:8545\", \"http://127.0.0.1:8546\"]", "simulate_urls = [\"http://127.0.0.1:8545\"]", "", "simulate_urls takes two fork URLs"),
         ("rpc_url = \"https://sepolia.base.org\"", "rpc_url = \"\"", "", "[chain] rpc_url is empty"),
         ("node_error_ticks = 5", "node_error_ticks = 0", "", "node_error_ticks is 0"),
         ("loss_hold = \"24h\"", "loss_hold = \"500ms\"", "", "loss_hold 500ms is not whole seconds"),
@@ -374,7 +386,7 @@ async fn run_serves_from_a_file_and_no_output_carries_a_secret() {
         command.arg("--config").arg(config).args(args);
         for var in [
             "RELAYER_RPC_URL",
-            "RELAYER_SIMULATE_URL",
+            "RELAYER_SIMULATE_URLS",
             "RELAYER_SIGNER",
             "RELAYER_PORT",
         ] {

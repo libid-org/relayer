@@ -11,10 +11,13 @@
 # Prefer RELAYER_RPC_URL when it carries an API key; logs show only its scheme, host
 # and port.
 rpc_url = "https://sepolia.base.org"
-# Optional, for a node without eth_simulateV1: an anvil fork of it
-# (`anvil --fork-url <rpc_url>`) that serves only the simulations, each after the
-# fork is reset to the node's latest block. Sends and every other read stay on rpc_url.
-# simulate_url = "http://127.0.0.1:8545"
+# Optional, for a node without eth_simulateV1: two anvil forks of it
+# (`anvil --fork-url <rpc_url>`) that serve only the simulations, the one in use as
+# it is. Once it is older than simulate_max_age, the other is reset to the node's
+# head in the background and takes over, so simulated state may be that much (plus
+# a reset) old. Sends and every other read stay on rpc_url.
+# simulate_urls = ["http://127.0.0.1:8545", "http://127.0.0.1:8546"]
+# simulate_max_age = "5s"
 chain_id = 84532
 # Optional: a chain-configurations network file, whose chain_id must equal the one
 # above.
