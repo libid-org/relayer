@@ -1,6 +1,6 @@
 //! The relayer's TOML file: one chain's [`Config`], its node and key, its state and how
-//! it serves. `RELAYER_RPC_URL`, `RELAYER_SIGNER` and `RELAYER_PORT` override the
-//! file; relative paths are read from the file's directory.
+//! it serves. `RELAYER_RPC_URL`, `RELAYER_SIMULATE_URL`, `RELAYER_SIGNER` and `RELAYER_PORT`
+//! override the file; relative paths are read from the file's directory.
 
 use std::{
     path::{
@@ -45,6 +45,8 @@ pub struct Settings {
     pub config: Config,
     /// The node's JSON-RPC endpoint.
     pub rpc_url: Option<String>,
+    /// An anvil fork of the node that serves its `eth_simulateV1`.
+    pub simulate_url: Option<String>,
     /// The key, for `libid-signer`: a hex key or an AWS KMS key id.
     pub signer: Option<String>,
     /// The SQLite ledger.
@@ -75,6 +77,7 @@ struct File {
 #[serde(deny_unknown_fields)]
 struct Chain {
     rpc_url: Option<String>,
+    simulate_url: Option<String>,
     chain_id: u64,
     network_file: Option<PathBuf>,
     #[serde(with = "humantime_serde")]
@@ -284,6 +287,16 @@ impl Settings {
                 "[chain] rpc_url is empty: set it, or drop it for RELAYER_RPC_URL".into(),
             );
         }
+        let simulate_url = env("RELAYER_SIMULATE_URL");
+        if simulate_url.as_deref() == Some("") {
+            return Err(
+                "RELAYER_SIMULATE_URL is empty: set it, or unset it for [chain] simulate_url"
+                    .into(),
+            );
+        }
+        if chain.simulate_url.as_deref() == Some("") {
+            return Err("[chain] simulate_url is empty: set it, or drop it".into());
+        }
         let signer = env("RELAYER_SIGNER");
         if signer.as_deref() == Some("") {
             return Err(
@@ -328,6 +341,7 @@ impl Settings {
         Ok(Self {
             config,
             rpc_url: rpc_url.or(chain.rpc_url),
+            simulate_url: simulate_url.or(chain.simulate_url),
             signer: signer.or(key.signer),
             db: base.join(state.db),
             port,

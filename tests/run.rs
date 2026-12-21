@@ -44,7 +44,10 @@ fn the_example_loads_with_its_overrides() {
         Settings::load(&write("example", text), env).map_err(|e| e.to_string())
     };
     let port = |value: &'static str| {
-        move |n: &str| (n != "RELAYER_RPC_URL").then(|| value.into())
+        move |n: &str| {
+            (!matches!(n, "RELAYER_RPC_URL" | "RELAYER_SIMULATE_URL"))
+                .then(|| value.into())
+        }
     };
     let refused = load(EXAMPLE, &port("x")).err().unwrap();
     assert_eq!(refused, "RELAYER_PORT: invalid digit found in string");
@@ -54,6 +57,10 @@ fn the_example_loads_with_its_overrides() {
         (s.rpc_url.unwrap(), s.signer.unwrap()),
         (url.into(), "7".into())
     );
+    assert_eq!(s.simulate_url, None, "no fork unless set");
+    let fork = |n: &str| (n == "RELAYER_SIMULATE_URL").then(|| "http://fork:8545".into());
+    let forked = load(EXAMPLE, &fork).unwrap().simulate_url;
+    assert_eq!(forked.as_deref(), Some("http://fork:8545"));
     assert_eq!(
         (s.port, s.metrics_port, s.config.chain_id),
         (7, 9090, 84532)
@@ -136,7 +143,7 @@ fn settings_it_cannot_run_with_are_refused() {
         move |n: &str| (n == name).then(|| value.to_owned())
     };
     #[rustfmt::skip]
-    let rows: [(&str, &str, &str, &str); 29] = [
+    let rows: [(&str, &str, &str, &str); 31] = [
         ("poll_interval = \"1s\"", "poll_interval = \"0s\"", "", "poll_interval"),
         ("concurrency_limit = 64", "concurrency_limit = 0", "", "concurrency_limit"),
         ("request_timeout = \"30s\"", "request_timeout = \"0s\"", "", "request_timeout"),
@@ -147,6 +154,8 @@ fn settings_it_cannot_run_with_are_refused() {
         ("", "", "RELAYER_PORT", "RELAYER_PORT 9090 is [http] metrics_port"),
         ("", "", "RELAYER_SIGNER", "RELAYER_SIGNER is empty"),
         ("", "", "RELAYER_RPC_URL", "RELAYER_RPC_URL is empty"),
+        ("", "", "RELAYER_SIMULATE_URL", "RELAYER_SIMULATE_URL is empty"),
+        ("# simulate_url = \"http://127.0.0.1:8545\"", "simulate_url = \"\"", "", "[chain] simulate_url is empty"),
         ("rpc_url = \"https://sepolia.base.org\"", "rpc_url = \"\"", "", "[chain] rpc_url is empty"),
         ("node_error_ticks = 5", "node_error_ticks = 0", "", "node_error_ticks is 0"),
         ("loss_hold = \"24h\"", "loss_hold = \"500ms\"", "", "loss_hold 500ms is not whole seconds"),
@@ -363,7 +372,12 @@ async fn run_serves_from_a_file_and_no_output_carries_a_secret() {
     let relayer = |config: &Path, env: &[(&str, &str)], args: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_relayer"));
         command.arg("--config").arg(config).args(args);
-        for var in ["RELAYER_RPC_URL", "RELAYER_SIGNER", "RELAYER_PORT"] {
+        for var in [
+            "RELAYER_RPC_URL",
+            "RELAYER_SIMULATE_URL",
+            "RELAYER_SIGNER",
+            "RELAYER_PORT",
+        ] {
             command.env_remove(var); // the file's, unless a row sets one
         }
         command.env("RUST_LOG", "trace").envs(env.iter().copied());

@@ -17,8 +17,14 @@ use alloy::{
         Provider,
         ProviderBuilder,
     },
-    rpc::types::TransactionRequest,
-    transports::http::reqwest,
+    rpc::{
+        client::ClientBuilder,
+        types::TransactionRequest,
+    },
+    transports::http::{
+        reqwest,
+        Http,
+    },
 };
 use libid_contracts::bindings::wallet::{
     IWebWallet,
@@ -44,6 +50,7 @@ use crate::{
         Relayer,
     },
     settings::Settings,
+    simulate::SimulateLayer,
 };
 
 /// How far back the chain's block time is measured.
@@ -58,6 +65,7 @@ pub async fn run(
     let Settings {
         config,
         rpc_url,
+        simulate_url,
         signer,
         db,
         port,
@@ -77,9 +85,19 @@ pub async fn run(
     let http = reqwest::Client::builder()
         .timeout(config.tick_timeout)
         .build()?;
+    let node = Http::with_client(http.clone(), rpc_url.parse()?);
+    let local = node.guess_local();
+    let client = match simulate_url {
+        Some(url) => {
+            tracing::info!("eth_simulateV1 goes to the fork at simulate_url");
+            let layer = SimulateLayer::new(http, url.parse()?);
+            ClientBuilder::default().layer(layer).transport(node, local)
+        }
+        None => ClientBuilder::default().transport(node, local),
+    };
     let provider = ProviderBuilder::new()
         .wallet(signer.wallet())
-        .connect_reqwest(http, rpc_url.parse()?);
+        .connect_client(client);
     for warning in check(&provider, &config, signer.address()).await? {
         tracing::warn!("{warning}");
     }
@@ -194,7 +212,8 @@ async fn simulates<P: Provider>(provider: &P, config: &Config) -> Result<(), Err
     };
     Err(format!(
         "the node's eth_simulateV1 of two calls in one block at a set time, which every \
-         request runs, failed ({e}): point rpc_url at a node that serves it"
+         request runs, failed ({e}): point rpc_url at a node that serves it, or simulate_url at \
+         an anvil fork of it"
     )
     .into())
 }

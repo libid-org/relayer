@@ -928,3 +928,108 @@ async fn a_debt_is_repaid_before_session_batches_fill_their_window() {
     let now = now.unwrap().as_secs();
     assert!(until > now && until % 3600 == 0, "{until}");
 }
+
+/// The relayer's key on `node`, with `eth_simulateV1` sent to the anvil fork at `fork`,
+/// as `run` builds it for `[chain] simulate_url`.
+fn routed(
+    node: alloy::transports::http::reqwest::Url,
+    fork: alloy::transports::http::reqwest::Url,
+    key: PrivateKeySigner,
+) -> DynProvider {
+    use alloy::{
+        rpc::client::ClientBuilder,
+        transports::http::{
+            reqwest,
+            Http,
+        },
+    };
+    use relayer::simulate::SimulateLayer;
+    let layer = SimulateLayer::new(reqwest::Client::new(), fork);
+    let client = ClientBuilder::default()
+        .layer(layer)
+        .transport(Http::new(node), true);
+    client.set_poll_interval(std::time::Duration::from_millis(10));
+    ProviderBuilder::new()
+        .wallet(key)
+        .connect_client(client)
+        .erased()
+}
+
+/// Only `eth_simulateV1` reaches the fork, after a reset to the node's latest block:
+/// the fork's chain id answers it, and it sees a transfer made after the fork began.
+#[tokio::test]
+async fn only_eth_simulate_goes_to_the_fork_reset_to_the_nodes_head() {
+    use alloy::rpc::types::{
+        simulate::{
+            SimBlock,
+            SimulatePayload,
+        },
+        state::AccountOverride,
+    };
+    let node = Anvil::new().spawn();
+    let fork = Anvil::new().fork(node.endpoint()).chain_id(777).spawn();
+    let key = PrivateKeySigner::from(node.keys()[0].clone());
+    let p = routed(node.endpoint_url(), fork.endpoint_url(), key);
+    assert_eq!(
+        p.get_chain_id().await.unwrap(),
+        node.chain_id(),
+        "read on the node"
+    );
+    let to = Address::repeat_byte(0x7e);
+    let sent = TransactionRequest::default().to(to).value(U256::from(5));
+    let receipt = p.send_transaction(sent).await.unwrap().get_receipt().await;
+    assert!(receipt.unwrap().status(), "sent on the node");
+    // CHAINID, and BALANCE of the calldata's first word, each returned as a word.
+    let (chain_id, balance) = (Address::repeat_byte(0xc1), Address::repeat_byte(0xba));
+    let code = |hex: &str| AccountOverride {
+        code: Some(Bytes::from(alloy::hex::decode(hex).unwrap())),
+        ..Default::default()
+    };
+    let mut overrides = alloy::rpc::types::state::StateOverride::default();
+    overrides.insert(chain_id, code("465f5260205ff3"));
+    overrides.insert(balance, code("5f35315f5260205ff3"));
+    let calls = vec![
+        TransactionRequest::default().to(chain_id),
+        TransactionRequest::default()
+            .to(balance)
+            .input(to.into_word().to_vec().into()),
+    ];
+    let payload = SimulatePayload {
+        block_state_calls: vec![SimBlock {
+            state_overrides: Some(overrides),
+            calls,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let blocks = p.simulate(&payload).await.unwrap();
+    let words: Vec<U256> = blocks[0]
+        .calls
+        .iter()
+        .map(|c| U256::from_be_slice(&c.return_data))
+        .collect();
+    assert_eq!(words, [U256::from(777), U256::from(5)]);
+}
+
+/// A quote, its relay-time check and the send, with every simulation on an anvil fork
+/// of the node: the onboarding lands on the node.
+#[tokio::test]
+async fn an_onboarding_lands_with_its_simulations_on_a_fork() {
+    let mut o = Onboarding::new(true).await;
+    let fork = Anvil::new().fork(o._anvil.endpoint()).spawn();
+    let forked = ProviderBuilder::new().connect_http(fork.endpoint_url());
+    let began = forked.get_block_number().await.unwrap();
+    let key = PrivateKeySigner::from(o._anvil.keys()[1].clone());
+    o.relayer = routed(o._anvil.endpoint_url(), fork.endpoint_url(), key);
+    o.owner.evm_mine(None).await.unwrap(); // a block the fork has not seen
+    let b = Batch(o.onboarding(), o.value, vec![&o.k], None);
+    let q = o.quote_with(&o.config(), &b).await;
+    let data = o.authorize(&b, Some(&q.call_gas)).await;
+    o.send(&o.request_at(&data, q.gas_limit).await).await;
+    o.assert_onboarded(o.refund()).await;
+    let at = forked.get_block_number().await.unwrap();
+    assert!(
+        at > began,
+        "the fork was reset to the node's later blocks: {began} → {at}"
+    );
+}

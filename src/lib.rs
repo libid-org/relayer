@@ -9,5 +9,6 @@ pub mod logs;
 pub mod quote;
 pub mod relay;
 pub mod settings;
+pub mod simulate;
 pub mod startup;
 pub mod stats;
