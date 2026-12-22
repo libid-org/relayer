@@ -239,7 +239,7 @@ const NODE_GAS: &str = "node-gas";
 const IP_GAS: &str = "ip-gas";
 
 /// The schema version, `PRAGMA user_version`, a database must have.
-const VERSION: i32 = 11;
+const VERSION: i32 = 12;
 
 /// The tables, created in a new database.
 const SCHEMA: &str = include_str!("schema.sql");
@@ -339,6 +339,8 @@ struct Ticking {
     /// The block time a send in flight at start, or one a reorg removed, was first
     /// watched at, while it stays in flight: its window begins there.
     since: BTreeMap<B256, u64>,
+    /// The block each uncharged receipt's balances first failed to read at.
+    unread: BTreeMap<B256, u64>,
 }
 
 /// Each request's ticks in a row with an error.
@@ -577,14 +579,14 @@ impl<P: Provider> Relayer<P> {
             .retain(|id, _| in_flight.iter().any(|(i, ..)| i == id));
         for (id, deadline, net, cover) in in_flight {
             let watched = self
-                .watch(&mut ticking.since, (id, deadline, net, cover), &head, mined)
+                .watch(&mut ticking, (id, deadline, net, cover), &head, mined)
                 .await;
             if let Some(Some(n)) = self.read(&mut ticking.receipt, id, watched, mined)? {
                 missing.insert(n, *ticking.missing.get(&n).unwrap_or(&head.number));
             }
         }
         for (id, net) in self.uncharged()? {
-            match self.resolve(id, net, &head).await {
+            match self.resolve(&mut ticking.unread, id, net, &head).await {
                 // A receipt a reorg removed: in flight again.
                 Ok(false) => {
                     ticking.receipt.clear(id);
@@ -793,16 +795,16 @@ impl<P: Provider> Relayer<P> {
     /// L1 fee, plus its value when a batch that ran skipped its refund; and R less the
     /// value it fronted refunded when the key's balance from the send's pinned block to
     /// the receipt's rose by at least that less `cost`, whoever's copy of the batch
-    /// paid it. `None` while the balances are unread, until `receipt_lag_blocks` past
-    /// its block, then its gas and L1 fee, unattributed for a send and borne for a
-    /// cancel. A cancel not refunded is the relayer's own; a send not refunded is unpaid.
+    /// paid it. `None` with the balances unread while `wait`, else its gas and L1 fee,
+    /// unattributed for a send and borne for a cancel. A cancel not refunded is the
+    /// relayer's own; a send not refunded is unpaid.
     async fn charge(
         &self,
         cancel: bool,
         sent: &Sent,
         receipt: &AnyTransactionReceipt,
         net: U256,
-        head: &Head,
+        wait: bool,
     ) -> Result<Option<Charge>, Error> {
         let gas = U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price);
         let cost = gas + l1_fee(receipt).map_err(unreadable)?;
@@ -815,14 +817,13 @@ impl<P: Provider> Relayer<P> {
         };
         // R less the value fronted: `R - value`, or R when a copy ran the batch.
         let received = net + value - fronted;
-        let block = receipt.block_number.unwrap_or_default();
         Ok(match self.balances(sent.pinned, receipt).await {
             Ok((pinned, at)) if at + cost >= pinned + received => {
                 Some(Charge::owed(cost, received, false))
             }
             Ok(_) if cancel => Some(Charge::borne(cost)),
             Ok(_) => Some(Charge::owed(cost + fronted, U256::ZERO, true)),
-            Err(_) if head.number < block + self.config.receipt_lag_blocks => None,
+            Err(_) if wait => None,
             Err(e) => {
                 let hash = receipt.transaction_hash;
                 tracing::warn!("{hash} charged to the relayer: {e}");
@@ -848,8 +849,15 @@ impl<P: Provider> Relayer<P> {
     }
 
     /// Record `id`'s receipt from any of its transactions with its charge, unless
-    /// charged at its block already. False with none.
-    async fn resolve(&self, id: B256, net: U256, head: &Head) -> Result<bool, Error> {
+    /// charged at its block already. Its balances unread, it waits `receipt_lag_blocks`
+    /// from the first tick they failed to read. False with none.
+    async fn resolve(
+        &self,
+        unread: &mut BTreeMap<B256, u64>,
+        id: B256,
+        net: U256,
+        head: &Head,
+    ) -> Result<bool, Error> {
         let Some(sent) = self.sent(id)? else {
             return Ok(false);
         };
@@ -881,10 +889,16 @@ impl<P: Provider> Relayer<P> {
             }
             let cancel = i > 0;
             let status = if cancel { "cancelled" } else { "included" };
-            let charge = self.charge(cancel, &sent, &receipt, net, head).await?;
+            let first = unread.remove(&id).unwrap_or(head.number);
+            let wait = head.number < first + self.config.receipt_lag_blocks;
+            let charge = self.charge(cancel, &sent, &receipt, net, wait).await?;
+            if charge.is_none() {
+                unread.insert(id, first);
+            }
             self.set_status(id, status, Some((&receipt, charge)), None)?;
             return Ok(true);
         }
+        unread.remove(&id);
         Ok(false)
     }
 
@@ -894,13 +908,13 @@ impl<P: Provider> Relayer<P> {
     /// or a lagging node's.
     async fn watch(
         &self,
-        since: &mut BTreeMap<B256, u64>,
+        ticking: &mut Ticking,
         (id, deadline, net, cover): (B256, u64, U256, Cover),
         head: &Head,
         mined: u64,
     ) -> Result<Option<u64>, Error> {
         // A receipt that does not parse is returned, to be struck, after the watch.
-        let unread = match self.resolve(id, net, head).await {
+        let unread = match self.resolve(&mut ticking.unread, id, net, head).await {
             Ok(true) => return Ok(None),
             Ok(false) => None,
             Err(e) if e.is::<Unreadable>() => Some(e),
@@ -910,15 +924,15 @@ impl<P: Provider> Relayer<P> {
             return Ok(None);
         };
         if unread.is_none() && self.set_status(id, "sent", None, None)? {
-            since.insert(id, head.time); // a receipt a reorg removed
+            ticking.since.insert(id, head.time); // a receipt a reorg removed
         }
         if mined > sent.nonce {
             return unread.map_or(Ok(Some(sent.nonce)), Err);
         }
         if self.resumed.contains(&sent.hashes[0]) {
-            since.entry(id).or_insert(head.time);
+            ticking.since.entry(id).or_insert(head.time);
         }
-        let from = since.get(&id).copied().unwrap_or(sent.signed_at);
+        let from = ticking.since.get(&id).copied().unwrap_or(sent.signed_at);
         let late = self.late(from).min(deadline);
         let last = sent.last()?;
         let run = Some((deadline, late));

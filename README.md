@@ -49,12 +49,12 @@ failed one an hour after it failed.
   admitted to repay. A cancel with no refund in that span, the relayer's own
   send priced out of its window, adds to `spent` alone: the relayer's loss,
   which the surcharge spreads, also when its balances stay unread
-  `receipt_lag_blocks` after its receipt. So does a send's charge the relayer
-  cannot attribute, its balances unread that long or its receipt unparsed,
-  which also clears the debt its batch was admitted to repay: the doubt goes
-  to the identity. A charge a
-  reorg replaces is subtracted first, from the debt, the ledger, and whether
-  the identity repaid or failed a repay.
+  `receipt_lag_blocks` after they first failed to read. So does a send's
+  charge the relayer cannot attribute, its balances unread that long or its
+  receipt unparsed, which also clears the debt its batch was admitted to
+  repay: the doubt goes to the identity. A charge a reorg replaces is
+  subtracted first, from the debt, the ledger, and whether the identity
+  repaid or failed a repay.
 - Quoted or relayed, an identity with a debt is `DebtOwed` (`args.debt`) for
   any batch but a repay: a session batch of refund calls only, at most
   `repay_gas_limit` (`/v1/config`'s `repayGasLimit`), or a sign-in, an
@@ -349,9 +349,9 @@ before requests in flight finish.
   stays right but that identity's debt is understated.
 - A reorg that removes the block a send was pinned at leaves its refund
   unread: its charge is the relayer's, unattributed, `receipt_lag_blocks`
-  after its receipt. One that mines a send in one block with the key's next
-  counts both sends' costs and refunds in the first one's charge: a paid send
-  whose next one reverts there is charged to its identity as unpaid.
+  after that read first fails. One that mines a send in one block with the
+  key's next counts both sends' costs and refunds in the first one's charge: a
+  paid send whose next one reverts there is charged to its identity as unpaid.
 - A reorg that moves a charged send to another block keeps the charge of its
   first block: a batch that reverts in its new block stays booked as
   refunded.
@@ -364,8 +364,8 @@ before requests in flight finish.
 - A send whose pinned block the node no longer holds state for when its
   balances are read, its cancel slow to land or the relayer down longer than
   the node keeps state, is charged to the relayer, unattributed,
-  `receipt_lag_blocks` after its receipt, which clears the debt its batch was
-  admitted to repay.
+  `receipt_lag_blocks` after that read first fails, which clears the debt its
+  batch was admitted to repay.
 - A first send the pool refuses is undone when the node then has no such
   hash. Behind a gateway that sends it to several nodes and answers one's
   refusal, another may hold it: it mines anyway, the key's nonce passes the

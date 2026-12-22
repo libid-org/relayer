@@ -534,7 +534,7 @@ async fn a_second_instance_or_an_older_schema_is_refused() {
     assert!(o.start(&db).await.err().unwrap().contains(&lock));
     let old = crate::db("schema");
     let conn = rusqlite::Connection::open(&old).unwrap();
-    conn.execute_batch("CREATE TABLE nonce (next); PRAGMA user_version = 5")
+    conn.execute_batch("CREATE TABLE nonce (next); PRAGMA user_version = 11")
         .unwrap();
     let refused = o.start(&old).await.err().unwrap();
     assert!(refused.contains("fresh database file"), "{refused}");
@@ -1027,6 +1027,15 @@ async fn a_balance_of_the_worst_cost_sends_on_an_op_stack_chain() {
         panic!("{status:?}")
     };
     assert!(!r.paused(), "paused by one request");
+    // A wei short of the cost and the value, though well over the cost.
+    o.set_balance(o.relayer_address, worst - U256::ONE).await;
+    oracle(10 * gwei).await;
+    assert_eq!(r.relay(&request).await.unwrap(), id);
+    oracle(20 * gwei).await;
+    r.tick().await.unwrap();
+    let status = r.status(id).await.unwrap().status;
+    let refused = matches!(status, Status::Failed(Refusal::RelayerUnderfunded { .. }));
+    assert!(refused, "{status:?}");
     o.set_balance(o.relayer_address, worst).await;
     oracle(10 * gwei).await;
     assert_eq!(r.relay(&request).await.unwrap(), id);
@@ -1746,7 +1755,7 @@ async fn an_unparsed_receipt_fails_charged_at_its_worst_after_its_ticks() {
 
 /// Strikes count in a row per request, apart for its run and its receipt, and from
 /// zero for a request queued again: a send struck short of `node_error_ticks` and a
-/// landed send's unparsed receipt between readable ones charge nothing.
+/// landed send's unparsed receipt between readable or missing ones charge nothing.
 #[tokio::test]
 async fn strikes_reset_and_count_apart() {
     let (o, path) = (Onboarding::new(true).await, db("strikes"));
@@ -1779,16 +1788,17 @@ async fn strikes_reset_and_count_apart() {
     r.relay(&request).await.unwrap();
     ticks(STALL, n - 1).await;
     o.owner.evm_mine(None).await.unwrap(); // landed; its balances unread when readable
-    let garbled = async |k: u32| {
+    let garbled = async |k: u32, then: u8| {
         mode.store(GARBLED, Ordering::Relaxed);
         for _ in 0..k {
             r.tick().await.expect_err("no strike");
         }
-        mode.store(BLIND, Ordering::Relaxed);
+        mode.store(then, Ordering::Relaxed);
         r.tick().await.unwrap();
     };
-    garbled(n - 1).await;
-    garbled(1).await;
+    garbled(n - 1, BLIND).await;
+    garbled(n - 1, GONE).await;
+    garbled(1, BLIND).await;
     let status = r.status(id).await.unwrap().status;
     assert!(matches!(status, Status::Included { .. }), "{status:?}");
     let stats = relayer::stats::stats(&path).unwrap();
@@ -1978,6 +1988,34 @@ async fn a_send_a_reorg_removes_past_its_window_is_sent_again() {
     }
 }
 
+/// An uncharged send whose receipt vanishes while its nonce is still mined has a window
+/// from then: unmined past its first one, it is sent again, not cancelled.
+#[tokio::test]
+async fn an_uncharged_send_a_reorg_removes_past_its_window_is_sent_again() {
+    let (o, path) = (Onboarding::new(true).await, db("gone-past-window"));
+    let (r, mode) = o.armable(&path).await;
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let id = o.onboard(&r, o.longest()).await.unwrap();
+    let late = o.now().await + o.config().inclusion_window.as_secs() + 1;
+    r.tick().await.unwrap();
+    let snap = o.owner.anvil_snapshot().await.unwrap();
+    o.mine_at(late, None).await;
+    mode.store(BLIND, Ordering::Relaxed);
+    r.tick().await.unwrap();
+    assert!(included(&r.status(id).await.unwrap().status));
+    mode.store(GONE, Ordering::Relaxed); // the receipt first, its nonce still mined
+    r.tick().await.unwrap();
+    let status = r.status(id).await.unwrap().status;
+    assert!(matches!(status, Status::Sent), "{status:?}");
+    mode.store(0, Ordering::Relaxed);
+    assert!(o.owner.anvil_revert(snap).await.unwrap());
+    o.owner.anvil_drop_all_transactions().await.unwrap();
+    o.mine_at(late + 1, None).await;
+    r.tick().await.unwrap();
+    assert_eq!(r.status(id).await.unwrap().tx_hashes.len(), 1, "cancelled");
+    o.settle(&r, id, included).await;
+}
+
 /// A send in flight at start whose deadline comes before a window's end is sent again,
 /// and cancelled at the deadline.
 #[tokio::test]
@@ -2070,6 +2108,36 @@ async fn unread_balances_charge_their_cost() {
     let again = o.batch(o.repay(o.refund() + U256::ONE));
     let again = r.relay(&o.request_for(&again).await).await;
     assert!(again.is_ok(), "{again:?}");
+}
+
+/// A receipt first read more than `receipt_lag_blocks` after its block still waits for
+/// its balances: one failed read charges nothing, and once they read, the unrefunded
+/// send is its identity's.
+#[tokio::test]
+async fn a_late_receipt_is_not_charged_on_one_failed_read() {
+    let (o, path) = (Onboarding::new(true).await, db("late-receipt"));
+    let (r, mode) = o.armable(&path).await;
+    let owed = U256::from(1_000_000_000u64);
+    owe(&path, o.identity(), owed);
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let id = o.queue(&r).await;
+    r.tick().await.unwrap();
+    let hash = r.status(id).await.unwrap().tx_hashes[0];
+    o.set_code(o.wallet, "00").await; // STOP: mined, no refund
+    let lag = o.config().receipt_lag_blocks;
+    o.owner.anvil_mine(Some(lag + 2), None).await.unwrap();
+    mode.store(BLIND, Ordering::Relaxed);
+    r.tick().await.unwrap();
+    let stats = || relayer::stats::stats(&path).unwrap();
+    assert_eq!(
+        (stats().pending, stats().debt),
+        (1, owed),
+        "charged on one failed read"
+    );
+    mode.store(0, Ordering::Relaxed);
+    r.tick().await.unwrap();
+    let lost = gas_cost(&o.receipt(hash).await) + o.value;
+    assert_eq!((stats().pending, stats().debt), (0, owed + lost));
 }
 
 /// A reverted batch is charged its gas and its receipt's `l1Fee`.
