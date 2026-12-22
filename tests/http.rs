@@ -390,6 +390,10 @@ async fn refusals_carry_their_decoded_names() {
     assert_eq!(config["queueWaitSeconds"], o.config().queue_wait.as_secs());
     assert_eq!(config["sessionGasLimit"], o.config().session_gas_limit);
     assert_eq!(config["repayGasLimit"], o.config().repay_gas_limit);
+    assert_eq!(config["signInGasLimit"], config["maxGasLimit"]);
+    let (_, unsponsored) = l1.call("/v1/config", None).await;
+    let sign_in = &unsponsored["signInGasLimit"];
+    assert_eq!(*sign_in, o.config().sign_in_gas_limit);
     let mut over = wire(&unclaimed);
     over["gasLimit"] = (max + 1).into();
     let (code, high) = s.call("/v1/relay", Some(over)).await;

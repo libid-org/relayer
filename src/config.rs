@@ -9,6 +9,8 @@ use alloy::primitives::{
 use libid_limits::WindowLimits;
 use serde::Deserialize;
 
+use crate::check::Kind;
+
 /// The send-to-inclusion window a production chain is configured with. The fee
 /// covers the base fee's growth over it and the quote's validity: ×1.49 on Base.
 pub const INCLUSION_WINDOW: Duration = Duration::from_secs(10);
@@ -49,6 +51,10 @@ pub const FEE_PERCENT: u64 = 10;
 /// estimated as a below-quorum transfer and refund, relayed at 215k on anvil, and a
 /// swap's 250k more.
 pub const SESSION_GAS_LIMIT: u64 = 1_000_000;
+
+/// The highest gas limit of a sign-in while onboarding is unsponsored: a passkey's login
+/// on a real X proof is quoted at 2.03M on anvil, and GitHub's verifier adds 80k.
+pub const SIGN_IN_GAS_LIMIT: u64 = 2_200_000;
 
 /// The highest gas limit of a repay batch, refund calls only: a below-quorum refund is
 /// relayed at 163k on anvil, a passkey's 16k more.
@@ -203,8 +209,12 @@ pub struct Config {
     pub session_gas_limit: u64,
     /// The highest gas limit of a repay batch.
     pub repay_gas_limit: u64,
-    /// Whether a batch that creates its wallet is sponsored; never on chain 1.
+    /// Whether the first sign-in of a wallet that never had a session is sponsored;
+    /// never on chain 1.
     pub sponsor_onboarding: bool,
+    /// The highest gas limit of a sign-in while onboarding is unsponsored, else
+    /// `max_gas_limit`.
+    pub sign_in_gas_limit: u64,
     /// The most a tick may take: past it, the tick is dropped where it stands.
     pub tick_timeout: Duration,
 }
@@ -245,6 +255,7 @@ impl Config {
             session_gas_limit: SESSION_GAS_LIMIT,
             repay_gas_limit: REPAY_GAS_LIMIT,
             sponsor_onboarding: true,
+            sign_in_gas_limit: SIGN_IN_GAS_LIMIT,
             tick_timeout: TICK_TIMEOUT,
         };
         let window = config.blocks(config.inclusion_window);
@@ -283,6 +294,12 @@ impl Config {
                 node,
             ),
             ("max_gas_limit", self.max_gas_limit, "per_ip_gas", ip),
+            (
+                "sign_in_gas_limit",
+                Kind::SignIn.max_gas(self),
+                "per_ip_gas",
+                ip,
+            ),
         ];
         for (cap, gas, windows, limits) in caps {
             let smallest = limits.and_then(WindowLimits::smallest);

@@ -98,9 +98,12 @@ repay_gas_limit = 300000
 # in its block holds its client IP (ClientHeld) for identities that never repaid a
 # batch.
 loss_hold = "24h"
-# Optional, true by default except on chain 1: whether a batch that creates its
-# wallet is sponsored; else OnboardingUnsponsored. Never on chain 1.
+# Optional, true by default except on chain 1: whether the first sign-in of a wallet
+# that never had a session is sponsored; else OnboardingUnsponsored. Never on chain 1.
 # sponsor_onboarding = false
+# Optional, 2200000 by default: the highest gas limit of a sign-in while onboarding is
+# unsponsored. At most max_gas_limit, which caps it otherwise.
+# sign_in_gas_limit = 2200000
 # The highest gas limit a request may be priced for: a real-proof onboarding's
 # createAndExecute is priced near 5.6M.
 max_gas_limit = 8000000

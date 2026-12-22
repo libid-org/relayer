@@ -721,6 +721,43 @@ async fn an_existing_wallet_is_relayed_signing_in_again_or_by_a_live_session() {
     assert!(session.byProof, "no session by login");
 }
 
+/// Where onboarding is unsponsored, a wallet that never had a session gets no sign-in,
+/// with code or without, and another's is capped at `sign_in_gas_limit`.
+#[tokio::test]
+async fn unsponsored_only_a_wallet_that_had_a_session_signs_in() {
+    let o = Onboarding::new(true).await;
+    let capped = |sponsor_onboarding, sign_in_gas_limit| Config {
+        sponsor_onboarding,
+        sign_in_gas_limit,
+        ..o.config()
+    };
+    let unsponsored = capped(false, o.config().max_gas_limit);
+    let onboarding = Batch(o.onboarding(), o.value, vec![&o.k], None);
+    let refund = o.repay(o.value + U256::from(CLAIMED / 100));
+    let login = Batch(o.signing_in(2, vec![refund]), o.value, vec![&o.k], None);
+    let refused = async |b: &Batch<'_>| {
+        let quoted = o.try_quote(&unsponsored, b).await;
+        assert!(
+            matches!(quoted, Err(Refusal::OnboardingUnsponsored)),
+            "{quoted:?}"
+        );
+    };
+    refused(&onboarding).await;
+    let factory = WalletFactory::new(o.stack.factory, &o.owner);
+    let create = &o.create;
+    mined!(factory.createWallet(create.platform_id, create.id_node, create.salt));
+    refused(&onboarding).await;
+    refused(&login).await;
+    o.quote_with(&o.config(), &onboarding).await;
+    o.land(&o.sign(&o.onboarding()).await, o.value).await;
+    let gas = o.quote_with(&unsponsored, &login).await.gas_limit;
+    let low = gas - 10_000; // a dummy signature's zero bytes vary
+    let over = o.try_quote(&capped(false, low), &login).await;
+    let named = matches!(over, Err(Refusal::GasLimitTooHigh { max }) if max == low);
+    assert!(named, "{over:?}");
+    o.quote_with(&capped(true, low), &login).await;
+}
+
 /// A session added by a batch signs nothing at its block's time, and signs from the
 /// next second.
 #[tokio::test]

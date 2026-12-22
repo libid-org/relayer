@@ -100,7 +100,8 @@ impl Kind {
     /// The highest gas limit of its kind.
     pub(crate) fn max_gas(self, config: &Config) -> u64 {
         match self {
-            Self::SignIn => config.max_gas_limit,
+            Self::SignIn if config.sponsor_onboarding => config.max_gas_limit,
+            Self::SignIn => config.sign_in_gas_limit,
             Self::Session => config.session_gas_limit,
             Self::Repay => config.repay_gas_limit,
         }
@@ -424,8 +425,8 @@ fn refund(executions: &[Execution], relayer: Address) -> Option<U256> {
     refunds(executions, relayer).reduce(U256::saturating_add)
 }
 
-/// What the relayer pays for: a batch that signs its wallet in, unless it creates the
-/// wallet where onboarding is unsponsored; else a batch of an existing wallet whose
+/// What the relayer pays for: a batch that signs its wallet in, unless the wallet never
+/// had a session where onboarding is unsponsored; else a batch of an existing wallet whose
 /// every signature is by a session live at its `at`, a repay batch when its calls are
 /// all refunds; else `SignInMissing`.
 pub(crate) async fn kind<P: Provider>(
@@ -440,10 +441,11 @@ pub(crate) async fn kind<P: Provider>(
 ) -> Result<Kind, Refusal> {
     let new = provider.get_code_at(wallet).await.map_err(node)?.is_empty();
     match signed_in(provider, wallet, new, executions).await {
-        Ok(()) if new && !config.sponsor_onboarding => {
-            Err(Refusal::OnboardingUnsponsored)
-        }
-        Ok(()) => Ok(Kind::SignIn),
+        Ok(()) if config.sponsor_onboarding => Ok(Kind::SignIn),
+        Ok(()) => match had_session(provider, wallet, new).await? {
+            true => Ok(Kind::SignIn),
+            false => Err(Refusal::OnboardingUnsponsored),
+        },
         Err(Refusal::SignInMissing) if !new => {
             let at = message.at.to::<u64>();
             if !live(provider, wallet, authorization, at).await? {
@@ -507,14 +509,23 @@ async fn signed_in<P: Provider>(
     if !calls(IWebWallet::linkIdentityCall::SELECTOR) {
         return Err(Refusal::SignInMissing);
     }
-    if new {
-        return Ok(());
-    }
-    let wallet = IWebWallet::new(wallet, provider);
-    match wallet.hadSession().call().await.map_err(node)? {
+    match had_session(provider, wallet, new).await? {
         false => Ok(()),
         true => Err(Refusal::SignInMissing),
     }
+}
+
+/// Whether `wallet` ever had a session: never while it is `new`, with no code.
+async fn had_session<P: Provider>(
+    provider: &P,
+    wallet: Address,
+    new: bool,
+) -> Result<bool, Refusal> {
+    if new {
+        return Ok(false);
+    }
+    let wallet = IWebWallet::new(wallet, provider);
+    wallet.hadSession().call().await.map_err(node)
 }
 
 /// The values of the batch's top-level `Execution(relayer, R, "")` calls.

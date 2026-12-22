@@ -88,7 +88,8 @@ seconds, a `tip_percentile` outside 50 to 90, an `inclusion_window` under two
 100, a `receipt_lag_blocks` or `node_error_ticks` of 0, a fixed `fee_params`
 with a `denominator` or `elasticity` of 0, a `session_gas_limit`
 or `repay_gas_limit` of 0 or
-over `max_gas_limit` or `per_node_gas`'s smallest window, a `max_gas_limit` over
+over `max_gas_limit` or `per_node_gas`'s smallest window, a `sign_in_gas_limit`
+of 0 or, with onboarding unsponsored, over `max_gas_limit`, a `max_gas_limit` over
 `per_ip_gas`'s, `per_ip_gas` without `per_ip`, `sponsor_onboarding = true` on
 chain 1, an API port equal to `metrics_port`, and an empty `RELAYER_RPC_URL`,
 `[chain] rpc_url`, `RELAYER_SIGNER` or `[key] signer`.
@@ -146,7 +147,7 @@ On `[http] port`:
 
 | Route                  | Body                     | Answer |
 | ---------------------- | ------------------------ | ------ |
-| `GET /v1/config`       |                          | `200` chain id, relayer (the refund address), factory, registry, supported releases, limits (`maxGasLimit`, `sessionGasLimit`, `repayGasLimit`, …), `feePercent` |
+| `GET /v1/config`       |                          | `200` chain id, relayer (the refund address), factory, registry, supported releases, limits (`maxGasLimit`, `sessionGasLimit`, `repayGasLimit`, `signInGasLimit`, …), `feePercent` |
 | `POST /v1/quote`       | `{wallet, create?, data}` | `200 {relayer, callGas, gasLimit, maxFeePerGas, l1FeeBound, minRefund, surcharge, debt, validUntil}` |
 | `POST /v1/relay`       | `{wallet, create?, data, gasLimit}` | `202 {id, status}` |
 | `GET /v1/relay/{id}`   |                          | `200 {status, txHashes, blockNumber?, reverted?, error?}` |
@@ -159,8 +160,12 @@ The relayer pays for a batch that signs its wallet in, which takes a fresh
 identity proof: a top-level call of the wallet (itself or `address(0)`) to
 `addSessionByLogin`, or to `linkIdentity` while the wallet has no code or never
 had a session, as a new wallet's onboarding does. With
-`sponsor_onboarding = false`, the default on chain 1, one that creates its
-wallet is `OnboardingUnsponsored`. It also pays for a session batch: one of an
+`sponsor_onboarding = false`, the default on chain 1, a wallet that never had a
+session, with code or without, is `OnboardingUnsponsored`, and any other's
+sign-in is at most `sign_in_gas_limit` (`/v1/config`'s `signInGasLimit`). A
+proven identity can still leave two logins unpaid there: the first loss is its
+debt, and the second, lost while repaying it, is `RepayFailed` from then on. It
+also pays for a session batch: one of an
 existing factory wallet whose every signature is by a session live at the
 batch's `at`, at most 16 sessions, at most `session_gas_limit` (`/v1/config`'s
 `sessionGasLimit`), its refund calls `(relayer, R, "")`
