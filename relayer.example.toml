@@ -19,6 +19,9 @@ rpc_url = "https://sepolia.base.org"
 # that has its block. Sends and every other read stay on rpc_url.
 # simulate_urls = ["http://127.0.0.1:8545", "http://127.0.0.1:8546"]
 # simulate_max_age = "5s"
+# Or no fork, on a node whose eth_call takes state and block overrides: each batch is
+# measured by a contract placed at the relayer's address for that call.
+# simulate_by = "eth_call"
 chain_id = 84532
 # Optional: a chain-configurations network file, whose chain_id must equal the one
 # above.

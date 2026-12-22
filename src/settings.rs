@@ -25,6 +25,7 @@ use crate::{
         Config,
         FeeParams,
         L1Fee,
+        SimulateBy,
         FEE_PERCENT,
         LOSS_HOLD,
         PER_IP_GAS,
@@ -84,6 +85,8 @@ struct Chain {
     simulate_urls: Option<Vec<String>>,
     #[serde(default, with = "humantime_serde")]
     simulate_max_age: Option<Duration>,
+    #[serde(default)]
+    simulate_by: SimulateBy,
     chain_id: u64,
     network_file: Option<PathBuf>,
     #[serde(with = "humantime_serde")]
@@ -314,6 +317,11 @@ impl Settings {
                 }
             },
         };
+        if simulate.is_some() && chain.simulate_by == SimulateBy::EthCall {
+            return Err("[chain] simulate_by \"eth_call\" uses no fork: drop it or \
+                        simulate_urls"
+                .into());
+        }
         let signer = env("RELAYER_SIGNER");
         if signer.as_deref() == Some("") {
             return Err(
@@ -327,6 +335,7 @@ impl Settings {
         }
         let config = Config {
             chain_id: chain.chain_id,
+            simulate_by: chain.simulate_by,
             factory: contracts.factory,
             supported_releases: limits.supported_releases,
             max_gas_limit: limits.max_gas_limit,

@@ -369,7 +369,7 @@ impl Request {
         let floors = floors(&message);
         let parts = (&message, &authorization);
         let (sim, cuts) = tokio::join!(
-            gas::simulate(provider, &call, late),
+            gas::simulate(provider, config, &call, late),
             cuts(provider, config, (wallet, create), parts, &executions, late),
         );
         let before = cuts?.map(|cuts| before(&cuts, &executions));
@@ -586,7 +586,7 @@ pub(crate) async fn cuts<P: Provider>(
     };
     let input = |c: &TransactionRequest| c.input().map(|i| gas::floor(i));
     let floors: Vec<_> = cuts.iter().map(|c| input(c).unwrap_or_default()).collect();
-    let runs = gas::simulate_all(provider, cuts, time).await?;
+    let runs = gas::simulate_all(provider, config, cuts, time).await?;
     let unsigned = IWebWallet::ExecutionNotSigned::SELECTOR;
     let ran = |r: &SimCallResult| r.status || r.return_data[..] == unsigned;
     if runs.len() != executions.len() + 1 || !runs.iter().all(ran) {

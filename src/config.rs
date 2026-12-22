@@ -135,11 +135,26 @@ pub enum FeeParams {
     Fixed(Eip1559),
 }
 
+/// The node's method that measures a batch's gas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub enum SimulateBy {
+    /// `eth_simulateV1`.
+    #[default]
+    #[serde(rename = "eth_simulateV1")]
+    EthSimulateV1,
+    /// `eth_call` with state and block overrides ([`crate::measure`]), for a node
+    /// without `eth_simulateV1`.
+    #[serde(rename = "eth_call")]
+    EthCall,
+}
+
 /// One chain's relayer configuration.
 #[derive(Clone, Debug)]
 pub struct Config {
     /// The chain every request is for.
     pub chain_id: u64,
+    /// The method the relayer measures a batch's gas with.
+    pub simulate_by: SimulateBy,
     /// `WalletFactory`, the create path's target and the voucher of its wallets.
     pub factory: Address,
     /// The release versions a target may run: the ones whose AUTHORIZED data layout
@@ -220,6 +235,7 @@ impl Config {
     pub fn anvil(chain_id: u64, factory: Address, relayer: Address) -> Self {
         let mut config = Self {
             chain_id,
+            simulate_by: SimulateBy::default(),
             factory,
             supported_releases: vec![1],
             max_gas_limit: MAX_TX_GAS,

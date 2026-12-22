@@ -47,7 +47,9 @@ use crate::{
         Eip1559,
         FeeParams,
         L1Fee,
+        SimulateBy,
     },
+    measure::measure,
 };
 
 /// Calldata gas per byte above a zero byte's (EIP-2028).
@@ -326,24 +328,31 @@ pub(crate) async fn latest<P: Provider>(provider: &P) -> Result<Header, Refusal>
     Ok(latest.ok_or_else(|| node("no latest block"))?.header)
 }
 
-/// `tx` run once with `eth_simulateV1` after the latest block, in a block at `time`.
+/// `tx` run once after the latest block, in a block at `time`.
 pub(crate) async fn simulate<P: Provider>(
     provider: &P,
+    config: &Config,
     tx: &TransactionRequest,
     time: u64,
 ) -> Result<SimCallResult, Refusal> {
-    let call = simulate_all(provider, vec![tx.clone()], time).await?;
+    let call = simulate_all(provider, config, vec![tx.clone()], time).await?;
     call.into_iter()
         .next()
-        .ok_or_else(|| node("eth_simulateV1 returned no call"))
+        .ok_or_else(|| node("the simulation returned no call"))
 }
 
-/// `txs` run in order with `eth_simulateV1` in one block after the latest, at `time`.
+/// `txs` run by [`Config::simulate_by`] after the latest block, at `time`: in order in
+/// one block with `eth_simulateV1`, each from the same state with `eth_call`.
 pub(crate) async fn simulate_all<P: Provider>(
     provider: &P,
+    config: &Config,
     txs: Vec<TransactionRequest>,
     time: u64,
 ) -> Result<Vec<SimCallResult>, Refusal> {
+    if config.simulate_by == SimulateBy::EthCall {
+        let latest = BlockId::latest();
+        return measure(provider, config.relayer, &txs, time, latest).await;
+    }
     let payload = SimulatePayload {
         block_state_calls: vec![SimBlock {
             block_overrides: Some(BlockOverrides {

@@ -203,7 +203,7 @@ async fn simulates<P: Provider>(provider: &P, config: &Config) -> Result<(), Err
     let ran = async {
         let latest = gas::latest(provider).await?.timestamp;
         let time = latest + config.inclusion_window.as_secs();
-        gas::simulate_all(provider, vec![call.clone(), call], time).await
+        gas::simulate_all(provider, config, vec![call.clone(), call], time).await
     };
     let e = match ran.await {
         Ok(runs) if runs.len() == 2 => return Ok(()),
@@ -214,7 +214,7 @@ async fn simulates<P: Provider>(provider: &P, config: &Config) -> Result<(), Err
     Err(format!(
         "the node's eth_simulateV1 of two calls in one block at a set time, which every \
          request runs, failed ({e}): point rpc_url at a node that serves it, or simulate_urls at \
-         two anvil forks of it"
+         two anvil forks of it, or try simulate_by = \"eth_call\""
     )
     .into())
 }

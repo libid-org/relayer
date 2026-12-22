@@ -73,6 +73,9 @@ fn the_example_loads_with_its_overrides() {
         .replace("# simulate_max_age = \"5s\"", "simulate_max_age = \"2s\"");
     let (_, age) = load(&aged, &|_| None).unwrap().simulate.unwrap();
     assert_eq!(age, Duration::from_secs(2));
+    let by_call = EXAMPLE.replace("# simulate_by", "simulate_by");
+    let by_call = load(&by_call, &|_| None).unwrap().config.simulate_by;
+    assert_eq!(by_call, relayer::config::SimulateBy::EthCall);
     assert_eq!(
         (s.port, s.metrics_port, s.config.chain_id),
         (7, 9090, 84532)
@@ -155,7 +158,7 @@ fn settings_it_cannot_run_with_are_refused() {
         move |n: &str| (n == name).then(|| value.to_owned())
     };
     #[rustfmt::skip]
-    let rows: [(&str, &str, &str, &str); 31] = [
+    let rows: [(&str, &str, &str, &str); 32] = [
         ("poll_interval = \"1s\"", "poll_interval = \"0s\"", "", "poll_interval"),
         ("concurrency_limit = 64", "concurrency_limit = 0", "", "concurrency_limit"),
         ("request_timeout = \"30s\"", "request_timeout = \"0s\"", "", "request_timeout"),
@@ -167,6 +170,7 @@ fn settings_it_cannot_run_with_are_refused() {
         ("", "", "RELAYER_SIGNER", "RELAYER_SIGNER is empty"),
         ("", "", "RELAYER_RPC_URL", "RELAYER_RPC_URL is empty"),
         ("", "", "RELAYER_SIMULATE_URLS", "simulate_urls takes two fork URLs"),
+        ("# simulate_urls = [\"http://127.0.0.1:8545\", \"http://127.0.0.1:8546\"]", "simulate_urls = [\"http://127.0.0.1:8545\", \"http://127.0.0.1:8546\"]\nsimulate_by = \"eth_call\"", "", "simulate_by \"eth_call\" uses no fork"),
         ("# simulate_urls = [\"http://127.0.0.1:8545\", \"http://127.0.0.1:8546\"]", "simulate_urls = [\"http://127.0.0.1:8545\"]", "", "simulate_urls takes two fork URLs"),
         ("rpc_url = \"https://sepolia.base.org\"", "rpc_url = \"\"", "", "[chain] rpc_url is empty"),
         ("node_error_ticks = 5", "node_error_ticks = 0", "", "node_error_ticks is 0"),

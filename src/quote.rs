@@ -137,7 +137,7 @@ impl Draft {
         let late = now + config.inclusion_window.as_secs();
         let parts = (&message, &authorization);
         let (sim, cuts) = tokio::join!(
-            gas::simulate(provider, &call, late),
+            gas::simulate(provider, config, &call, late),
             cuts(provider, config, (wallet, create), parts, &executions, late),
         );
         let (sim, cuts) = (sim?, cuts?);
