@@ -260,6 +260,25 @@ mod tests {
         assert_eq!(priced(&[0x01_0000, 0xff]), base + 4 * NONZERO_BYTE);
     }
 
+    /// The draft's run stops at its first signature, a passkey's not fully checked.
+    #[test]
+    fn a_passkey_that_signs_first_costs_its_check() {
+        let message = ExecuteMessage::default();
+        let priced = |key: usize| {
+            let authorization = ExecuteAuthorization {
+                signatures: vec![SessionSignature {
+                    key: vec![1; key].into(),
+                    signature: Bytes::from([1; 65]),
+                }],
+                ..Default::default()
+            };
+            let refunds = [U256::from(1)].into_iter();
+            unmeasured(&message, &authorization, refunds, &[])
+        };
+        let passkey = WalletGas::vendored().verify(KeyKind::WebAuthn);
+        assert_eq!(priced(64), priced(20) + passkey);
+    }
+
     #[test]
     fn a_refund_drafted_at_zero_costs_a_value_transfer() {
         let message = ExecuteMessage::default();
