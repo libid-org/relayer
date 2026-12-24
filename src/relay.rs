@@ -249,6 +249,41 @@ impl<P: Provider> Relayer<P> {
         Ok((id, self.ledger.queue(id, &checked, client)?))
     }
 
+    /// `id`'s status and its transactions.
+    pub async fn status(&self, id: B256) -> Result<Report, Error> {
+        Ok(self.ledger.report(id)?.ok_or(Stop::Unknown)?)
+    }
+
+    /// Whether sending paused: a foreign nonce, a balance below `min_balance`, a first
+    /// send refused for a pending transaction of the key, our nonce mined with no
+    /// receipt of ours for `receipt_lag_blocks`, the key's nonce behind the ledger's with
+    /// none of ours in flight, or an OP-stack operator fee.
+    pub fn paused(&self) -> bool {
+        let (low, unexplained) = (self.low.load(Relaxed), self.unexplained.load(Relaxed));
+        let fee = self.operator_fee.load(Relaxed);
+        self.paused.load(Relaxed) || low || unexplained || fee
+    }
+
+    /// The configuration it runs with.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// The key's balance at the last tick's pinned block.
+    pub(crate) fn balance(&self) -> Option<U256> {
+        *self.balance.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The identities' losses not yet repaid.
+    pub fn debt(&self) -> Result<U256, Error> {
+        self.ledger.debt()
+    }
+
+    /// How long the oldest queued or sent request has stood so, in seconds.
+    pub fn oldest_in_flight(&self) -> Result<Option<u64>, Error> {
+        self.ledger.oldest_in_flight()
+    }
+
     /// [`Self::step`] within `tick_timeout`. Past it the tick is dropped where it
     /// stands: each send is committed before its broadcast, so the next tick resumes it.
     pub async fn tick(&self) -> Result<(), Error> {
@@ -415,39 +450,101 @@ impl<P: Provider> Relayer<P> {
         Ok(())
     }
 
-    /// Whether sending paused: a foreign nonce, a balance below `min_balance`, a first
-    /// send refused for a pending transaction of the key, our nonce mined with no
-    /// receipt of ours for `receipt_lag_blocks`, the key's nonce behind the ledger's with
-    /// none of ours in flight, or an OP-stack operator fee.
-    pub fn paused(&self) -> bool {
-        let (low, unexplained) = (self.low.load(Relaxed), self.unexplained.load(Relaxed));
-        let fee = self.operator_fee.load(Relaxed);
-        self.paused.load(Relaxed) || low || unexplained || fee
+    /// Resolve `id` from a receipt of any of its transactions. With none, broadcast its
+    /// send again until its window ends, never past its deadline, or it no longer runs,
+    /// then cancel it. Its nonce when mined with no receipt of ours: another sender's,
+    /// or a lagging node's.
+    async fn watch(
+        &self,
+        ticking: &mut Ticking,
+        request: &InFlight,
+        head: &Head,
+        mined: u64,
+    ) -> Result<Option<u64>, Error> {
+        let (id, refund) = (request.id, &request.refund);
+        // A receipt that does not parse is returned, to be struck, after the watch.
+        let unread = match self
+            .resolve(&mut ticking.unread, id, refund.net, head)
+            .await
+        {
+            Ok(true) => return Ok(None),
+            Ok(false) => None,
+            Err(e) if e.is::<Unreadable>() => Some(e),
+            Err(e) => return Err(e),
+        };
+        let Some(sent) = self.ledger.sent(id)? else {
+            return Ok(None);
+        };
+        if unread.is_none() && self.ledger.back_in_flight(id)? {
+            ticking.since.insert(id, head.time); // a receipt a reorg removed
+        }
+        if mined > sent.nonce {
+            return unread.map_or(Ok(Some(sent.nonce)), Err);
+        }
+        if self.resumed.contains(&sent.hashes[0]) {
+            ticking.since.entry(id).or_insert(head.time);
+        }
+        let from = ticking.since.get(&id).copied().unwrap_or(sent.signed_at);
+        let late = self.late(from).min(request.deadline);
+        let last = sent.last()?;
+        let over = last.cancel || head.time >= late;
+        if over || !self.resend(&last, request, head, late).await? {
+            self.cancel(id, &last, refund.l1_bound, head).await?;
+        }
+        unread.map_or(Ok(None), Err)
     }
 
-    /// The configuration it runs with.
-    pub fn config(&self) -> &Config {
-        &self.config
+    /// Record `id`'s receipt from any of its transactions with its charge, unless
+    /// charged at its block already. Its balances unread, it waits `receipt_lag_blocks`
+    /// from the first tick they failed to read. False with none.
+    async fn resolve(
+        &self,
+        unread: &mut BTreeMap<B256, u64>,
+        id: B256,
+        net: U256,
+        head: &Head,
+    ) -> Result<bool, Error> {
+        let Some(sent) = self.ledger.sent(id)? else {
+            return Ok(false);
+        };
+        for (i, hash) in sent.hashes.iter().enumerate() {
+            let Some((block, receipt)) = self.receipt(*hash).await? else {
+                continue;
+            };
+            if self.ledger.charged_at(id, block)? {
+                return Ok(true);
+            }
+            let cancel = i > 0;
+            let first = unread.remove(&id).unwrap_or(head.number);
+            let wait = head.number < first + self.config.receipt_lag_blocks;
+            let charge = self.charge(cancel, &sent, &receipt, net, wait).await?;
+            if charge.is_none() {
+                unread.insert(id, first);
+            }
+            self.ledger.land(id, cancel, &receipt, charge)?;
+            return Ok(true);
+        }
+        unread.remove(&id);
+        Ok(false)
     }
 
-    /// `id`'s status and its transactions.
-    pub async fn status(&self, id: B256) -> Result<Report, Error> {
-        Ok(self.ledger.report(id)?.ok_or(Stop::Unknown)?)
-    }
-
-    /// How long the oldest queued or sent request has stood so, in seconds.
-    pub fn oldest_in_flight(&self) -> Result<Option<u64>, Error> {
-        self.ledger.oldest_in_flight()
-    }
-
-    /// The identities' losses not yet repaid.
-    pub fn debt(&self) -> Result<U256, Error> {
-        self.ledger.debt()
-    }
-
-    /// The key's balance at the last tick's pinned block.
-    pub(crate) fn balance(&self) -> Option<U256> {
-        *self.balance.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The receipt of `hash` and its block's hash, once it is in one. Read as any
+    /// chain's, which keeps an OP-stack `l1Fee`.
+    async fn receipt(
+        &self,
+        hash: B256,
+    ) -> Result<Option<(B256, AnyTransactionReceipt)>, Error> {
+        let get = self
+            .provider
+            .raw_request("eth_getTransactionReceipt".into(), (hash,));
+        let receipt: Option<AnyTransactionReceipt> =
+            get.await.map_err(|e| match e.is_deser_error() {
+                true => unreadable(e),
+                false => e.into(),
+            })?;
+        // A pending transaction's names no block.
+        let mined = receipt.filter(|r| r.block_number.is_some());
+        Ok(mined.and_then(|r| Some((r.block_hash?, r))))
     }
 
     /// What `receipt` of `sent`'s send, or of a cancel, cost the relayer: its gas and
@@ -507,101 +604,31 @@ impl<P: Provider> Relayer<P> {
         Ok((start, balance(BlockId::hash(hash)).await?))
     }
 
-    /// Record `id`'s receipt from any of its transactions with its charge, unless
-    /// charged at its block already. Its balances unread, it waits `receipt_lag_blocks`
-    /// from the first tick they failed to read. False with none.
-    async fn resolve(
+    /// `result`, of reading `id`'s receipt: a success clears its strikes; a receipt that
+    /// does not parse is struck, and charged at its worst after `node_error_ticks` once
+    /// the mined count is past its nonce.
+    fn strike_receipt<T>(
         &self,
-        unread: &mut BTreeMap<B256, u64>,
+        strikes: &mut Strikes,
         id: B256,
-        net: U256,
-        head: &Head,
-    ) -> Result<bool, Error> {
-        let Some(sent) = self.ledger.sent(id)? else {
-            return Ok(false);
-        };
-        for (i, hash) in sent.hashes.iter().enumerate() {
-            let Some((block, receipt)) = self.receipt(*hash).await? else {
-                continue;
-            };
-            if self.ledger.charged_at(id, block)? {
-                return Ok(true);
-            }
-            let cancel = i > 0;
-            let first = unread.remove(&id).unwrap_or(head.number);
-            let wait = head.number < first + self.config.receipt_lag_blocks;
-            let charge = self.charge(cancel, &sent, &receipt, net, wait).await?;
-            if charge.is_none() {
-                unread.insert(id, first);
-            }
-            self.ledger.land(id, cancel, &receipt, charge)?;
-            return Ok(true);
-        }
-        unread.remove(&id);
-        Ok(false)
-    }
-
-    /// The receipt of `hash` and its block's hash, once it is in one. Read as any
-    /// chain's, which keeps an OP-stack `l1Fee`.
-    async fn receipt(
-        &self,
-        hash: B256,
-    ) -> Result<Option<(B256, AnyTransactionReceipt)>, Error> {
-        let get = self
-            .provider
-            .raw_request("eth_getTransactionReceipt".into(), (hash,));
-        let receipt: Option<AnyTransactionReceipt> =
-            get.await.map_err(|e| match e.is_deser_error() {
-                true => unreadable(e),
-                false => e.into(),
-            })?;
-        // A pending transaction's names no block.
-        let mined = receipt.filter(|r| r.block_number.is_some());
-        Ok(mined.and_then(|r| Some((r.block_hash?, r))))
-    }
-
-    /// Resolve `id` from a receipt of any of its transactions. With none, broadcast its
-    /// send again until its window ends, never past its deadline, or it no longer runs,
-    /// then cancel it. Its nonce when mined with no receipt of ours: another sender's,
-    /// or a lagging node's.
-    async fn watch(
-        &self,
-        ticking: &mut Ticking,
-        request: &InFlight,
-        head: &Head,
+        result: Result<T, Error>,
         mined: u64,
-    ) -> Result<Option<u64>, Error> {
-        let (id, refund) = (request.id, &request.refund);
-        // A receipt that does not parse is returned, to be struck, after the watch.
-        let unread = match self
-            .resolve(&mut ticking.unread, id, refund.net, head)
-            .await
-        {
-            Ok(true) => return Ok(None),
-            Ok(false) => None,
-            Err(e) if e.is::<Unreadable>() => Some(e),
+    ) -> Result<Option<T>, Error> {
+        let e = match result {
+            Ok(t) => {
+                strikes.clear(id);
+                return Ok(Some(t));
+            }
+            Err(e) if e.is::<Unreadable>() => e,
             Err(e) => return Err(e),
         };
-        let Some(sent) = self.ledger.sent(id)? else {
-            return Ok(None);
-        };
-        if unread.is_none() && self.ledger.back_in_flight(id)? {
-            ticking.since.insert(id, head.time); // a receipt a reorg removed
+        let landed = self.ledger.nonce(id)?.is_some_and(|nonce| mined > nonce);
+        if strikes.strike(id) < self.config.node_error_ticks || !landed {
+            return Err(e);
         }
-        if mined > sent.nonce {
-            return unread.map_or(Ok(Some(sent.nonce)), Err);
-        }
-        if self.resumed.contains(&sent.hashes[0]) {
-            ticking.since.entry(id).or_insert(head.time);
-        }
-        let from = ticking.since.get(&id).copied().unwrap_or(sent.signed_at);
-        let late = self.late(from).min(request.deadline);
-        let last = sent.last()?;
-        let over = last.cancel || head.time >= late;
-        if over || !self.resend(&last, request, head, late).await? {
-            self.cancel(id, &last, refund.l1_bound, head).await?;
-        }
-        unread.map_or(Ok(None), Err)
+        tracing::warn!("{id} charged at its worst: its receipt: {e}");
+        strikes.clear(id);
+        self.ledger.charge_worst(id, &e).map(|()| None)
     }
 
     /// Sign the queued transaction at `nonce` with its fee cap at most the pinned
@@ -682,6 +709,12 @@ impl<P: Provider> Relayer<P> {
         })
     }
 
+    /// Mark `id` failed for `refusal`; true, as the next may be sent.
+    fn fail(&self, id: B256, refusal: &Refusal) -> Result<bool, Error> {
+        self.ledger.fail(id, refusal)?;
+        Ok(true)
+    }
+
     /// `refusal` of `id`'s send: a node error that is not deterministic holds the queue
     /// as the tick's error for `node_error_ticks` ticks in a row; any other fails it.
     fn strike_send(
@@ -697,39 +730,6 @@ impl<P: Provider> Relayer<P> {
             }
             refusal => self.fail(id, &refusal),
         }
-    }
-
-    /// `result`, of reading `id`'s receipt: a success clears its strikes; a receipt that
-    /// does not parse is struck, and charged at its worst after `node_error_ticks` once
-    /// the mined count is past its nonce.
-    fn strike_receipt<T>(
-        &self,
-        strikes: &mut Strikes,
-        id: B256,
-        result: Result<T, Error>,
-        mined: u64,
-    ) -> Result<Option<T>, Error> {
-        let e = match result {
-            Ok(t) => {
-                strikes.clear(id);
-                return Ok(Some(t));
-            }
-            Err(e) if e.is::<Unreadable>() => e,
-            Err(e) => return Err(e),
-        };
-        let landed = self.ledger.nonce(id)?.is_some_and(|nonce| mined > nonce);
-        if strikes.strike(id) < self.config.node_error_ticks || !landed {
-            return Err(e);
-        }
-        tracing::warn!("{id} charged at its worst: its receipt: {e}");
-        strikes.clear(id);
-        self.ledger.charge_worst(id, &e).map(|()| None)
-    }
-
-    /// Mark `id` failed for `refusal`; true, as the next may be sent.
-    fn fail(&self, id: B256, refusal: &Refusal) -> Result<bool, Error> {
-        self.ledger.fail(id, refusal)?;
-        Ok(true)
     }
 
     /// A 0-value self-send at `last`'s nonce, its worst at the L1 bound `l1`. The last
