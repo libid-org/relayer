@@ -391,50 +391,12 @@ impl<P: Provider> Relayer<P> {
     /// with the relayer's key.
     pub async fn start(provider: P, config: Config, db: &Path) -> Result<Self, Error> {
         config.validate()?;
-        let mut lock = db.as_os_str().to_owned();
-        lock.push(".lock");
-        let lock = PathBuf::from(lock);
-        let unopened =
-            |path: &Path, e: String| format!("{} cannot be opened: {e}", path.display());
-        let file = File::create(&lock).map_err(|e| unopened(&lock, e.to_string()))?;
-        match file.try_lock() {
-            Err(std::fs::TryLockError::WouldBlock) => {
-                let held = format!("{} is held by another relayer", lock.display());
-                return Err(
-                    format!("{held}: stop it, or give this one another state.db").into(),
-                );
-            }
-            Err(std::fs::TryLockError::Error(e)) => {
-                return Err(format!("{} cannot be locked: {e}", lock.display()).into());
-            }
-            Ok(()) => {}
-        }
-        let mut conn = Connection::open(db).map_err(|e| unopened(db, e.to_string()))?;
-        let tables: u64 =
-            conn.query_row("SELECT count(*) FROM sqlite_master", [], first)?;
-        if tables == 0 {
-            let tx = conn.transaction()?;
-            tx.execute_batch(SCHEMA)?;
-            tx.pragma_update(None, "user_version", VERSION)?;
-            tx.commit()?;
-        } else {
-            versioned(&conn, db)?;
-        }
+        let (conn, lock) = open(db)?;
         let mined = provider.get_transaction_count(config.relayer).latest();
-        let (mined, next) = (
-            mined.await?,
-            conn.query_row("SELECT next FROM nonce", [], first),
-        );
-        match next.optional()? {
-            None => drop(conn.execute("INSERT INTO nonce (next) VALUES (?1)", [mined])?),
-            Some(next) => explained(&provider, &conn, mined, next).await?,
-        }
-        let sql = format!("SELECT send FROM identities WHERE {IN_FLIGHT}");
-        let resumed = rows(&conn, &sql, [mined], |r| r.get::<_, Vec<u8>>(0))?;
-        let resumed = resumed
-            .iter()
-            .map(|raw| Ok(Attempt::read(raw.clone().into(), false)?.hash));
-        let resumed = resumed.collect::<Result<_, Error>>()?;
+        let mined = mined.await?;
+        let next = start_at(&conn, mined)?;
+        explained(&provider, &conn, mined, next).await?;
+        let resumed = sends_in_flight(&conn, mined)?;
         let growth = gas::window_growth(&provider, &config)
             .await
             .map_err(refused)?;
@@ -456,7 +418,7 @@ impl<P: Provider> Relayer<P> {
             operator_fee: AtomicBool::new(false),
             balance: Mutex::new(None),
             ticking: Default::default(),
-            _lock: file,
+            _lock: lock,
         })
     }
 
@@ -604,7 +566,7 @@ impl<P: Provider> Relayer<P> {
             }
         }
         self.prune(&head)?;
-        let next = self.db().query_row("SELECT next FROM nonce", [], first)?;
+        let next = self.next_nonce()?;
         let behind = mined < next && self.in_flight(mined)?.is_empty();
         let lag = self.config.receipt_lag_blocks;
         let unexplained = behind || missing.values().any(|at| head.number >= at + lag);
@@ -678,6 +640,26 @@ impl<P: Provider> Relayer<P> {
             Ok((b256(r, 0)?, r.get(1)?, net, cover))
         };
         rows(&self.db(), &sql, [mined], row)
+    }
+
+    /// The next nonce to sign at.
+    fn next_nonce(&self) -> Result<u64, Error> {
+        Ok(self.db().query_row("SELECT next FROM nonce", [], first)?)
+    }
+
+    /// The nonce `id` was sent at, if it was.
+    fn nonce(&self, id: B256) -> Result<Option<u64>, Error> {
+        let sql = "SELECT nonce FROM identities WHERE id = ?1";
+        let nonce = self.db().query_row(sql, [&id[..]], first).optional()?;
+        Ok(nonce.flatten())
+    }
+
+    /// `id`'s charge is booked for its receipt in `block`.
+    fn charged_at(&self, id: B256, block: B256) -> Result<bool, Error> {
+        let sql = "SELECT count(*) FROM identities \
+                   WHERE id = ?1 AND block_hash = ?2 AND loss IS NOT NULL";
+        let at = params![&id[..], &block[..]];
+        Ok(self.db().query_row(sql, at, first::<u64>)? == 1)
     }
 
     /// The oldest queued request.
@@ -883,12 +865,7 @@ impl<P: Provider> Relayer<P> {
             else {
                 continue;
             };
-            let sql = "SELECT count(*) FROM identities \
-                       WHERE id = ?1 AND block_hash = ?2 AND loss IS NOT NULL";
-            let charged =
-                self.db()
-                    .query_row(sql, params![&id[..], &block[..]], first::<u64>);
-            if charged? == 1 {
+            if self.charged_at(id, block)? {
                 return Ok(true);
             }
             let cancel = i > 0;
@@ -1043,12 +1020,7 @@ impl<P: Provider> Relayer<P> {
             Err(e) if e.is::<Unreadable>() => e,
             Err(e) => return Err(e),
         };
-        let sql = "SELECT nonce FROM identities WHERE id = ?1";
-        let nonce = self.db().query_row(sql, [&id[..]], first::<Option<u64>>);
-        let landed = nonce
-            .optional()?
-            .flatten()
-            .is_some_and(|nonce| mined > nonce);
+        let landed = self.nonce(id)?.is_some_and(|nonce| mined > nonce);
         if strikes.strike(id) < self.config.node_error_ticks || !landed {
             return Err(e);
         }
@@ -1367,6 +1339,68 @@ impl<P: Provider> Relayer<P> {
     }
 }
 
+/// Lock and open the database at `db`, creating its tables when it is new.
+fn open(db: &Path) -> Result<(Connection, File), Error> {
+    let mut lock = db.as_os_str().to_owned();
+    lock.push(".lock");
+    let lock = PathBuf::from(lock);
+    let unopened =
+        |path: &Path, e: String| format!("{} cannot be opened: {e}", path.display());
+    let file = File::create(&lock).map_err(|e| unopened(&lock, e.to_string()))?;
+    match file.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let held = format!("{} is held by another relayer", lock.display());
+            return Err(
+                format!("{held}: stop it, or give this one another state.db").into(),
+            );
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(format!("{} cannot be locked: {e}", lock.display()).into());
+        }
+        Ok(()) => {}
+    }
+    let mut conn = Connection::open(db).map_err(|e| unopened(db, e.to_string()))?;
+    let tables: u64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], first)?;
+    if tables == 0 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA)?;
+        tx.pragma_update(None, "user_version", VERSION)?;
+        tx.commit()?;
+    } else {
+        versioned(&conn, db)?;
+    }
+    Ok((conn, file))
+}
+
+/// The next nonce: `mined`, stored, in a new database.
+fn start_at(db: &Connection, mined: u64) -> Result<u64, Error> {
+    let next = db
+        .query_row("SELECT next FROM nonce", [], first)
+        .optional()?;
+    if next.is_none() {
+        db.execute("INSERT INTO nonce (next) VALUES (?1)", [mined])?;
+    }
+    Ok(next.unwrap_or(mined))
+}
+
+/// The hashes of the sends in flight at the mined count.
+fn sends_in_flight(db: &Connection, mined: u64) -> Result<BTreeSet<B256>, Error> {
+    let sql = format!("SELECT send FROM identities WHERE {IN_FLIGHT}");
+    let sends = rows(db, &sql, [mined], |r| r.get::<_, Vec<u8>>(0))?;
+    let hash = |raw: Vec<u8>| Ok(Attempt::read(raw.into(), false)?.hash);
+    sends.into_iter().map(hash).collect()
+}
+
+/// The nonce of each row in flight at the mined count, and its transactions' hashes.
+fn hashes_in_flight(db: &Connection, mined: u64) -> Result<Vec<(u64, Vec<B256>)>, Error> {
+    let sql = format!("SELECT nonce, hashes FROM identities WHERE {IN_FLIGHT}");
+    let row = |r: &Row| {
+        let hashes = r.get::<_, Vec<u8>>(1)?;
+        Ok((r.get(0)?, hashes.chunks(32).map(B256::from_slice).collect()))
+    };
+    rows(db, &sql, [mined], row)
+}
+
 /// `conn`, the ledger at `db`, has the schema version [`VERSION`].
 pub(crate) fn versioned(conn: &Connection, db: &Path) -> Result<(), Error> {
     let version: i32 = conn.query_row("PRAGMA user_version", [], first)?;
@@ -1639,15 +1673,12 @@ async fn explained<P: Provider>(
     mined: u64,
     next: u64,
 ) -> Result<(), Error> {
-    let sql = format!("SELECT nonce, hashes FROM identities WHERE {IN_FLIGHT}");
-    let in_flight = rows(db, &sql, [mined], |r| {
-        Ok((r.get::<_, u64>(0)?, r.get::<_, Vec<u8>>(1)?))
-    })?;
+    let in_flight = hashes_in_flight(db, mined)?;
     let below = in_flight.iter().filter(|a| a.0 < mined);
     let mut unexplained: BTreeSet<_> = below.clone().map(|a| a.0).collect();
     for (nonce, hashes) in below {
-        for hash in hashes.chunks(32).map(B256::from_slice) {
-            if provider.get_transaction_receipt(hash).await?.is_some() {
+        for hash in hashes {
+            if provider.get_transaction_receipt(*hash).await?.is_some() {
                 unexplained.remove(nonce);
             }
         }
