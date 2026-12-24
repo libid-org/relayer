@@ -75,6 +75,7 @@ use crate::{
         Queued,
         Refund,
         Sent,
+        State,
     },
     node_error::{
         deterministic,
@@ -231,20 +232,20 @@ impl<P: Provider> Relayer<P> {
         &self,
         request: &Request,
         client: Option<ClientKey>,
-    ) -> Result<(B256, String), Refusal> {
+    ) -> Result<(B256, State), Refusal> {
         let (message, ..) = decode(&request.data).ok_or(Refusal::NoncanonicalData)?;
         let (p, c, wallet) = (&self.provider, &self.config, request.wallet);
         let call = outer(c, wallet, request.create, &request.data, message.value);
         let id = request_id(c.chain_id, &call, message.value);
-        if let Some(stored) = self.ledger.stored(id)? {
-            return Ok(stored);
+        if let Some(state) = self.ledger.stored(id)? {
+            return Ok((id, state));
         }
         if self.paused() {
             return Err(Refusal::Paused);
         }
         let terms = |identity| self.ledger.terms(identity);
         let checked = request.check_with(p, c, terms).await?;
-        self.ledger.queue(id, &checked, client)
+        Ok((id, self.ledger.queue(id, &checked, client)?))
     }
 
     /// [`Self::step`] within `tick_timeout`. Past it the tick is dropped where it
@@ -290,7 +291,7 @@ impl<P: Provider> Relayer<P> {
                 // A receipt a reorg removed: in flight again.
                 Ok(false) => {
                     ticking.receipt.clear(id);
-                    if self.ledger.set_status(id, "sent", None, None)? {
+                    if self.ledger.back_in_flight(id)? {
                         ticking.since.insert(id, head.time);
                     }
                 }
@@ -494,15 +495,13 @@ impl<P: Provider> Relayer<P> {
                 return Ok(true);
             }
             let cancel = i > 0;
-            let status = if cancel { "cancelled" } else { "included" };
             let first = unread.remove(&id).unwrap_or(head.number);
             let wait = head.number < first + self.config.receipt_lag_blocks;
             let charge = self.charge(cancel, &sent, &receipt, net, wait).await?;
             if charge.is_none() {
                 unread.insert(id, first);
             }
-            self.ledger
-                .set_status(id, status, Some((&receipt, charge)), None)?;
+            self.ledger.land(id, cancel, &receipt, charge)?;
             return Ok(true);
         }
         unread.remove(&id);
@@ -537,7 +536,7 @@ impl<P: Provider> Relayer<P> {
         let Some(sent) = self.ledger.sent(id)? else {
             return Ok(None);
         };
-        if unread.is_none() && self.ledger.set_status(id, "sent", None, None)? {
+        if unread.is_none() && self.ledger.back_in_flight(id)? {
             ticking.since.insert(id, head.time); // a receipt a reorg removed
         }
         if mined > sent.nonce {
@@ -673,7 +672,7 @@ impl<P: Provider> Relayer<P> {
 
     /// Mark `id` failed for `refusal`; true, as the next may be sent.
     fn fail(&self, id: B256, refusal: &Refusal) -> Result<bool, Error> {
-        self.ledger.set_status(id, "failed", None, Some(refusal))?;
+        self.ledger.fail(id, refusal)?;
         Ok(true)
     }
 

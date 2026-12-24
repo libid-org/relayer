@@ -339,8 +339,8 @@ async fn relay<P: Provider + 'static>(
     };
     let request = parse::<Request>(&body)?;
     let submitted = s.relayer.submit(&request, client).await;
-    let (id, status) = submitted.map_err(|refusal| s.refused(refusal))?;
-    let body = json!({"id": id, "status": status});
+    let (id, state) = submitted.map_err(|refusal| s.refused(refusal))?;
+    let body = json!({"id": id, "status": state.text()});
     Ok((C::ACCEPTED, Json(body)).into_response())
 }
 

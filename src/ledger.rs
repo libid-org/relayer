@@ -7,7 +7,10 @@ use std::{
         BTreeMap,
         BTreeSet,
     },
-    fs::File,
+    fs::{
+        File,
+        TryLockError,
+    },
     path::{
         Path,
         PathBuf,
@@ -198,6 +201,29 @@ struct Effect {
     failed_repays: i64,
 }
 
+/// A row's status.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum State {
+    Queued,
+    Sent,
+    Included,
+    Cancelled,
+    Failed,
+}
+
+impl State {
+    /// The text it is stored and answered as.
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Sent => "sent",
+            Self::Included => "included",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// Where a request stands.
 #[derive(Debug)]
 pub enum Status {
@@ -294,18 +320,14 @@ impl Ledger {
         let unopened =
             |path: &Path, e: String| format!("{} cannot be opened: {e}", path.display());
         let file = File::create(&lock).map_err(|e| unopened(&lock, e.to_string()))?;
-        match file.try_lock() {
-            Err(std::fs::TryLockError::WouldBlock) => {
-                let held = format!("{} is held by another relayer", lock.display());
-                return Err(
-                    format!("{held}: stop it, or give this one another state.db").into(),
-                );
-            }
-            Err(std::fs::TryLockError::Error(e)) => {
-                return Err(format!("{} cannot be locked: {e}", lock.display()).into());
-            }
-            Ok(()) => {}
-        }
+        let name = lock.display();
+        file.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => format!(
+                "{name} is held by another relayer: stop it, or give this one another \
+                 state.db"
+            ),
+            TryLockError::Error(e) => format!("{name} cannot be locked: {e}"),
+        })?;
         let mut conn = Connection::open(db).map_err(|e| unopened(db, e.to_string()))?;
         let tables: u64 =
             conn.query_row("SELECT count(*) FROM sqlite_master", [], first)?;
@@ -357,10 +379,7 @@ impl Ledger {
         mined: u64,
     ) -> Result<Vec<(u64, Vec<B256>)>, Error> {
         let sql = format!("SELECT nonce, hashes FROM identities WHERE {IN_FLIGHT}");
-        let row = |r: &Row| {
-            let hashes = r.get::<_, Vec<u8>>(1)?;
-            Ok((r.get(0)?, hashes.chunks(32).map(B256::from_slice).collect()))
-        };
+        let row = |r: &Row| Ok((r.get(0)?, hashes(r, 1)?));
         rows(&self.db(), &sql, [mined], row)
     }
 
@@ -369,9 +388,9 @@ impl Ledger {
         terms(&self.db(), identity).map_err(|e| format!("the ledger: {e}"))
     }
 
-    /// `id` and its status when it is stored and has not failed.
+    /// `id`'s state when it is stored and has not failed.
     #[allow(clippy::result_large_err)] // the `Refusal` that `relay` returns
-    pub(crate) fn stored(&self, id: B256) -> Result<Option<(B256, String)>, Refusal> {
+    pub(crate) fn stored(&self, id: B256) -> Result<Option<State>, Refusal> {
         stored(&self.db(), id)
     }
 
@@ -387,7 +406,7 @@ impl Ledger {
         id: B256,
         checked: &Checked,
         client: Option<ClientKey>,
-    ) -> Result<(B256, String), Refusal> {
+    ) -> Result<State, Refusal> {
         let tx = serde_json::to_string(&checked.tx).map_err(ledger_failure)?;
         let mut db = self.db();
         let db = db.transaction().map_err(ledger_failure)?;
@@ -421,7 +440,7 @@ impl Ledger {
         insert_queued(&db, id, tx, checked, terms.debt, client)
             .map_err(ledger_failure)?;
         db.commit().map_err(ledger_failure)?;
-        Ok((id, "queued".into()))
+        Ok(State::Queued)
     }
 
     /// The oldest queued request.
@@ -468,10 +487,9 @@ impl Ledger {
             "SELECT nonce, hashes, send, cancel, signed_at, pinned FROM identities \
                    WHERE id = ?1 AND send IS NOT NULL";
         let row = |r: &Row| {
-            let hashes = r.get::<_, Vec<u8>>(1)?;
             Ok(Sent {
                 nonce: r.get(0)?,
-                hashes: hashes.chunks(32).map(B256::from_slice).collect(),
+                hashes: hashes(r, 1)?,
                 send: r.get::<_, Vec<u8>>(2)?.into(),
                 cancel: r.get::<_, Option<Vec<u8>>>(3)?.map(Into::into),
                 signed_at: r.get(4)?,
@@ -555,13 +573,41 @@ impl Ledger {
         Ok(tx.commit()?)
     }
 
-    /// Move `id` to `status`, with a receipt and its charge booked in place of the one
-    /// before, or a failure, which sent nothing and releases the gas its windows
-    /// counted; the row's time when the status changes, and whether it did.
-    pub(crate) fn set_status(
+    /// `id` is in flight again, its receipt gone and its charge taken back; false when
+    /// it already was.
+    pub(crate) fn back_in_flight(&self, id: B256) -> Result<bool, Error> {
+        self.set_state(id, State::Sent, None, None)
+    }
+
+    /// `id` landed with `receipt`, of its send or of a `cancel`: its `charge`, once
+    /// known, is booked in place of the one before.
+    pub(crate) fn land(
         &self,
         id: B256,
-        status: &str,
+        cancel: bool,
+        receipt: &AnyTransactionReceipt,
+        charge: Option<Charge>,
+    ) -> Result<(), Error> {
+        let to = match cancel {
+            true => State::Cancelled,
+            false => State::Included,
+        };
+        self.set_state(id, to, Some((receipt, charge)), None)?;
+        Ok(())
+    }
+
+    /// `id` failed for `refusal` and sent nothing: its windows get its gas back.
+    pub(crate) fn fail(&self, id: B256, refusal: &Refusal) -> Result<(), Error> {
+        self.set_state(id, State::Failed, None, Some(refusal))?;
+        Ok(())
+    }
+
+    /// Move `id` to state `to`, with a receipt and its charge booked in place of the one
+    /// before, or a failure; the row's time when the state changes, and whether it did.
+    fn set_state(
+        &self,
+        id: B256,
+        to: State,
         receipt: Option<(&AnyTransactionReceipt, Option<Charge>)>,
         failed: Option<&Refusal>,
     ) -> Result<bool, Error> {
@@ -572,23 +618,20 @@ impl Ledger {
         let reverted = receipt.map(|r| !r.status());
         let mut db = self.db();
         let db = db.transaction()?;
-        let was: String = db.query_row(
-            "SELECT status FROM identities WHERE id = ?1",
-            [&id[..]],
-            first,
-        )?;
+        let sql = "SELECT status FROM identities WHERE id = ?1";
+        let was = db.query_row(sql, [&id[..]], |r| state(r, 0))?;
         db.execute(
             "UPDATE identities SET at = iif(status = ?2, at, unixepoch()), status = ?2, \
              block = ?3, reverted = ?4, failure = ?5, detail = ?6, block_hash = ?7 \
              WHERE id = ?1",
-            params![&id[..], status, block, reverted, failure, detail, hash],
+            params![&id[..], to.text(), block, reverted, failure, detail, hash],
         )?;
         self.book(&db, id, charge.flatten())?;
         if failed.is_some() {
             release(&db, id)?;
         }
         db.commit()?;
-        Ok(was != status)
+        Ok(was != to)
     }
 
     /// Charge `id` unattributed at its stored worst, the most its send or a cancel costs
@@ -682,30 +725,22 @@ impl Ledger {
         let sql = "SELECT status, block, reverted, failure, detail, hashes \
                    FROM identities WHERE id = ?1";
         let row = |r: &Row| {
-            let (block, reverted) =
-                (r.get::<_, Option<_>>(1)?, r.get::<_, Option<_>>(2)?);
-            let failure = (r.get::<_, Option<String>>(3)?, r.get(4)?);
-            let hashes = r.get::<_, Option<Vec<u8>>>(5)?.unwrap_or_default();
-            Ok((
-                first::<String>(r)?,
-                block.unwrap_or(0),
-                reverted.unwrap_or(false),
-                failure,
-                hashes.chunks(32).map(B256::from_slice).collect(),
-            ))
+            let status = match state(r, 0)? {
+                State::Queued => Status::Queued,
+                State::Sent => Status::Sent,
+                State::Included => Status::Included {
+                    block: r.get(1)?,
+                    reverted: r.get(2)?,
+                },
+                State::Cancelled => Status::Cancelled,
+                State::Failed => {
+                    Status::Failed(decode_failure(&r.get::<_, String>(3)?, r.get(4)?))
+                }
+            };
+            let tx_hashes = hashes(r, 5)?;
+            Ok(Report { status, tx_hashes })
         };
-        let found = self.db().query_row(sql, [&id[..]], row).optional()?;
-        let Some((status, block, reverted, (failure, detail), tx_hashes)) = found else {
-            return Ok(None);
-        };
-        let status = match &status[..] {
-            "queued" => Status::Queued,
-            "sent" => Status::Sent,
-            "included" => Status::Included { block, reverted },
-            "cancelled" => Status::Cancelled,
-            _ => Status::Failed(decode_failure(&failure.unwrap_or_default(), detail)),
-        };
-        Ok(Some(Report { status, tx_hashes }))
+        Ok(self.db().query_row(sql, [&id[..]], row).optional()?)
     }
 
     /// How long the oldest queued or sent request has stood so, in seconds.
@@ -766,13 +801,14 @@ pub(crate) fn debt(db: &Connection) -> Result<U256, Error> {
     Ok(db.query_row("SELECT debt FROM ledger", [], |r| u256(r, 0))?)
 }
 
-/// `id` and its status when it is stored and has not failed.
+/// `id`'s state when it is stored and has not failed.
 #[allow(clippy::result_large_err)] // the `Refusal` that `relay` returns
-fn stored(db: &Connection, id: B256) -> Result<Option<(B256, String)>, Refusal> {
-    let status = "SELECT status FROM identities WHERE id = ?1";
-    let status = db.query_row(status, [&id[..]], first::<String>).optional();
-    let status = status.map_err(ledger_failure)?.filter(|s| s != "failed");
-    Ok(status.map(|status| (id, status)))
+fn stored(db: &Connection, id: B256) -> Result<Option<State>, Refusal> {
+    let sql = "SELECT status FROM identities WHERE id = ?1";
+    let found = db.query_row(sql, [&id[..]], |r| state(r, 0)).optional();
+    Ok(found
+        .map_err(ledger_failure)?
+        .filter(|s| *s != State::Failed))
 }
 
 /// [`stored`], or room for `id` in `identity`'s row: none, or a failed one.
@@ -783,15 +819,15 @@ fn admit(
     db: &Connection,
     id: B256,
     (platform, id_node): Identity,
-) -> Result<Option<(B256, String)>, Refusal> {
+) -> Result<Option<State>, Refusal> {
     if let Some(stored) = stored(db, id)? {
         return Ok(Some(stored));
     }
     let sql = "SELECT id, status FROM identities WHERE platform = ?1 AND id_node = ?2";
-    let row = |r: &Row| Ok((b256(r, 0)?, r.get::<_, String>(1)?));
+    let row = |r: &Row| Ok((b256(r, 0)?, state(r, 1)?));
     let found = db.query_row(sql, [&platform[..], &id_node[..]], row);
     match found.optional().map_err(ledger_failure)? {
-        Some((id, status)) if status != "failed" => Err(Refusal::IdentityBusy { id }),
+        Some((id, state)) if state != State::Failed => Err(Refusal::IdentityBusy { id }),
         _ => Ok(None),
     }
 }
@@ -1022,23 +1058,17 @@ pub(crate) fn counts(db: &Connection) -> Result<(BTreeMap<String, u64>, u64), Er
 }
 
 /// A failure as stored: its name and its fields, a node error's text redacted.
-fn encode_failure(refusal: &Refusal) -> (String, Vec<u8>) {
-    let words = |a: &U256, b: &U256| [a.to_be_bytes::<32>(), b.to_be_bytes()].concat();
-    match refusal {
-        Refusal::Reverted { data, .. } => ("Reverted".into(), data.to_vec()),
-        Refusal::RefundTooLow { refund, required } => {
-            ("RefundTooLow".into(), words(refund, required))
-        }
-        Refusal::RelayerUnderfunded { balance, required } => {
-            ("RelayerUnderfunded".into(), words(balance, required))
-        }
-        Refusal::UnsupportedRelease { version } => {
-            let version = U256::from(*version).to_be_bytes::<32>();
-            ("UnsupportedRelease".into(), version.to_vec())
-        }
-        Refusal::Node(e) => ("Node".into(), logs::redact(e).into_bytes()),
-        other => (other.name().into(), vec![]),
-    }
+fn encode_failure(refusal: &Refusal) -> (&'static str, Vec<u8>) {
+    let words = |a: &U256, b: &U256| [word(*a), word(*b)].concat();
+    let detail = match refusal {
+        Refusal::Reverted { data, .. } => data.to_vec(),
+        Refusal::RefundTooLow { refund, required } => words(refund, required),
+        Refusal::RelayerUnderfunded { balance, required } => words(balance, required),
+        Refusal::UnsupportedRelease { version } => word(U256::from(*version)).to_vec(),
+        Refusal::Node(e) => logs::redact(e).into_bytes(),
+        _ => vec![],
+    };
+    (refusal.name(), detail)
 }
 
 /// The failure [`encode_failure`] stored: what a send refuses.
@@ -1121,6 +1151,22 @@ fn b256(row: &Row, i: usize) -> rusqlite::Result<B256> {
     Ok(B256::from_slice(&row.get::<_, Vec<u8>>(i)?))
 }
 
+fn state(row: &Row, i: usize) -> rusqlite::Result<State> {
+    Ok(match &row.get::<_, String>(i)?[..] {
+        "queued" => State::Queued,
+        "sent" => State::Sent,
+        "included" => State::Included,
+        "cancelled" => State::Cancelled,
+        _ => State::Failed,
+    })
+}
+
+/// The hashes stored end to end in column `i`, none when it is NULL.
+fn hashes(row: &Row, i: usize) -> rusqlite::Result<Vec<B256>> {
+    let stored = row.get::<_, Option<Vec<u8>>>(i)?.unwrap_or_default();
+    Ok(stored.chunks(32).map(B256::from_slice).collect())
+}
+
 pub(crate) fn u256(row: &Row, i: usize) -> rusqlite::Result<U256> {
     Ok(U256::from_be_slice(&row.get::<_, Vec<u8>>(i)?))
 }
@@ -1166,7 +1212,7 @@ mod tests {
         ];
         for refusal in stored {
             let (name, detail) = encode_failure(&refusal);
-            let read = decode_failure(&name, Some(detail));
+            let read = decode_failure(name, Some(detail));
             assert_eq!(format!("{read:?}"), format!("{refusal:?}"));
         }
         let unknown = decode_failure("Unknown", None);
