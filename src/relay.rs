@@ -49,6 +49,7 @@ use alloy::{
     sol_types::SolValue,
 };
 use libid_limits::ClientKey;
+use tokio::time::Instant;
 
 use crate::{
     check::{
@@ -267,28 +268,86 @@ impl<P: Provider> Relayer<P> {
     /// finds it off.
     async fn step(&self) -> Result<(), Error> {
         let mut ticking = self.ticking.lock().await;
-        let started = tokio::time::Instant::now();
-        let mut head = gas::head(&self.provider, &self.config)
+        let started = Instant::now();
+        let head = gas::head(&self.provider, &self.config)
             .await
             .map_err(refused)?;
-        let relayer = self.config.relayer;
-        let mined = self.provider.get_transaction_count(relayer);
+        let mined = self.provider.get_transaction_count(self.config.relayer);
         let mined = mined.block_id(head.at()).await?;
-        let mut missing = BTreeMap::new();
+        let missing = self.watch_in_flight(&mut ticking, &head, mined).await?;
+        self.charge_landed(&mut ticking, &head, mined).await?;
+        let lag = self.config.receipt_lag_blocks;
+        self.ledger.prune(&head, lag)?;
+
+        let next = self.ledger.next_nonce()?;
+        let idle = self.ledger.in_flight(mined)?.is_empty();
+        let behind = idle && mined < next;
+        let overdue = missing.values().any(|at| head.number >= at + lag);
+        self.unexplained.store(behind || overdue, Relaxed);
+        ticking.missing = missing;
+        if mined > next && !self.paused.swap(true, Relaxed) {
+            let ahead = format!("the key's nonce {mined} is past the ledger's {next}");
+            tracing::error!("{ahead}: another sender's transaction; sending paused");
+        }
+        let balance = self.read_balance(&head).await?;
+        if behind {
+            return Err(format!(
+                "the key's nonce {mined} is behind the ledger's {next} with none of our \
+                 sends in flight: sending paused until it is mined"
+            )
+            .into());
+        }
+        if self.paused.load(Relaxed) || mined < next || !idle {
+            return Ok(());
+        }
+        let floor = self.config.min_balance;
+        if balance < floor {
+            return Err(Stop::LowBalance(format!(
+                "balance {balance} below min_balance {floor}: sending paused until it is \
+                 funded"
+            ))
+            .into());
+        }
+        self.check_operator_fee(&head).await?;
+        self.send_queue(&mut ticking, head, next, balance, started)
+            .await
+    }
+
+    /// Watch each request in flight. Our nonces mined with no receipt of ours, and the
+    /// block each was first seen at.
+    async fn watch_in_flight(
+        &self,
+        ticking: &mut Ticking,
+        head: &Head,
+        mined: u64,
+    ) -> Result<BTreeMap<u64, u64>, Error> {
         let in_flight = self.ledger.in_flight(mined)?;
         ticking
             .since
             .retain(|id, _| in_flight.iter().any(|r| r.id == *id));
+        let mut missing = BTreeMap::new();
         for request in in_flight {
-            let watched = self.watch(&mut ticking, &request, &head, mined).await;
-            let read = self.read(&mut ticking.receipt, request.id, watched, mined)?;
-            if let Some(Some(n)) = read {
-                missing.insert(n, *ticking.missing.get(&n).unwrap_or(&head.number));
+            let watched = self.watch(ticking, &request, head, mined).await;
+            let read =
+                self.strike_receipt(&mut ticking.receipt, request.id, watched, mined)?;
+            if let Some(nonce) = read.flatten() {
+                let first = ticking.missing.get(&nonce).unwrap_or(&head.number);
+                missing.insert(nonce, *first);
             }
         }
+        Ok(missing)
+    }
+
+    /// Read again the receipt of each landed request left uncharged, which is in flight
+    /// again when a reorg removed it.
+    async fn charge_landed(
+        &self,
+        ticking: &mut Ticking,
+        head: &Head,
+        mined: u64,
+    ) -> Result<(), Error> {
         for (id, net) in self.ledger.uncharged()? {
-            match self.resolve(&mut ticking.unread, id, net, &head).await {
-                // A receipt a reorg removed: in flight again.
+            match self.resolve(&mut ticking.unread, id, net, head).await {
                 Ok(false) => {
                     ticking.receipt.clear(id);
                     if self.ledger.back_in_flight(id)? {
@@ -296,67 +355,55 @@ impl<P: Provider> Relayer<P> {
                     }
                 }
                 resolved => {
-                    self.read(&mut ticking.receipt, id, resolved, mined)?;
+                    self.strike_receipt(&mut ticking.receipt, id, resolved, mined)?;
                 }
             }
         }
-        self.ledger.prune(&head, self.config.receipt_lag_blocks)?;
-        let next = self.ledger.next_nonce()?;
-        let behind = mined < next && self.ledger.in_flight(mined)?.is_empty();
-        let lag = self.config.receipt_lag_blocks;
-        let unexplained = behind || missing.values().any(|at| head.number >= at + lag);
-        self.unexplained.store(unexplained, Relaxed);
-        ticking.missing = missing;
-        if mined > next && !self.paused.swap(true, Relaxed) {
-            let ahead = format!("the key's nonce {mined} is past the ledger's {next}");
-            tracing::error!("{ahead}: another sender's transaction; sending paused");
-        }
-        let balance = self
-            .provider
-            .get_balance(relayer)
-            .block_id(head.at())
-            .await?;
-        let floor = self.config.min_balance;
+        Ok(())
+    }
+
+    /// The key's balance at `head`, kept for the metrics and [`Self::paused`].
+    async fn read_balance(&self, head: &Head) -> Result<U256, Error> {
+        let balance = self.provider.get_balance(self.config.relayer);
+        let balance = balance.block_id(head.at()).await?;
         *self.balance.lock().unwrap_or_else(PoisonError::into_inner) = Some(balance);
-        self.low.store(balance < floor, Relaxed);
-        if behind {
-            let behind = format!("the key's nonce {mined} is behind the ledger's {next}");
-            return Err(format!(
-                "{behind} with none of our sends in flight: sending paused until it is mined"
-            )
-            .into());
-        }
-        if self.paused.load(Relaxed)
-            || mined < next
-            || !self.ledger.in_flight(mined)?.is_empty()
-        {
+        self.low.store(balance < self.config.min_balance, Relaxed);
+        Ok(balance)
+    }
+
+    /// Fail the tick while the OP-stack operator fee is on. Read only with a request to
+    /// send, or to see that it is off again.
+    async fn check_operator_fee(&self, head: &Head) -> Result<(), Error> {
+        if self.ledger.queued()?.is_none() && !self.operator_fee.load(Relaxed) {
             return Ok(());
         }
-        if self.low.load(Relaxed) {
-            let low = format!("balance {balance} below min_balance {floor}");
-            return Err(Stop::LowBalance(format!(
-                "{low}: sending paused until it is funded"
-            ))
-            .into());
-        }
-        if self.ledger.queued()?.is_some() || self.operator_fee.load(Relaxed) {
-            let fee = gas::operator_fee(&self.provider, &self.config, head.at()).await;
-            let fee = fee.map_err(refused)?;
-            self.operator_fee
-                .store(matches!(fee, OperatorFee::On(..)), Relaxed);
-            if let OperatorFee::On(s, c) = fee {
-                let on = format!("the operator fee is on (scalar {s}, constant {c})");
-                return Err(Stop::OperatorFee(format!(
-                    "{on}, which no refund bounds: sending paused until it is off"
-                ))
-                .into());
-            }
-        }
+        let fee = gas::operator_fee(&self.provider, &self.config, head.at()).await;
+        let fee = fee.map_err(refused)?;
+        self.operator_fee
+            .store(matches!(fee, OperatorFee::On(..)), Relaxed);
+        let OperatorFee::On(s, c) = fee else {
+            return Ok(());
+        };
+        Err(Stop::OperatorFee(format!(
+            "the operator fee is on (scalar {s}, constant {c}), which no refund bounds: \
+             sending paused until it is off"
+        ))
+        .into())
+    }
+
+    /// Send the oldest queued request; while one fails, the next at a head read again,
+    /// until the tick has run [`FAILING_TICK`].
+    async fn send_queue(
+        &self,
+        ticking: &mut Ticking,
+        mut head: Head,
+        nonce: u64,
+        balance: U256,
+        started: Instant,
+    ) -> Result<(), Error> {
         while let Some(queued) = self.ledger.queued()? {
             let id = queued.id;
-            let failed = self
-                .send(&mut ticking, queued, &head, next, balance)
-                .await?;
+            let failed = self.send(ticking, queued, &head, nonce, balance).await?;
             ticking.send.clear(id); // out of the queue
             if !failed || started.elapsed() >= FAILING_TICK {
                 break;
@@ -614,12 +661,12 @@ impl<P: Provider> Relayer<P> {
         let vouched = vouched(&self.provider, &self.config, wallet, create);
         let run = self.runs(&attempt.raw, deadline, head, self.late(head.time));
         if let Err(refusal) = async { vouched.await.and(run.await) }.await {
-            return self.strike(&mut ticking.send, id, refusal);
+            return self.strike_send(&mut ticking.send, id, refusal);
         }
         self.ledger.commit(id, &attempt, worst, head)?;
         match self.broadcast(&attempt, Some(refund), None, head).await {
             Err(e) => match e.downcast::<Refused>() {
-                Ok(refused) => self.strike(&mut ticking.send, id, refused.0),
+                Ok(refused) => self.strike_send(&mut ticking.send, id, refused.0),
                 Err(e) => Err(e),
             },
             Ok(_) => Ok(false),
@@ -628,7 +675,7 @@ impl<P: Provider> Relayer<P> {
 
     /// `refusal` of `id`'s send: a node error that is not deterministic holds the queue
     /// as the tick's error for `node_error_ticks` ticks in a row; any other fails it.
-    fn strike(
+    fn strike_send(
         &self,
         strikes: &mut Strikes,
         id: B256,
@@ -646,7 +693,7 @@ impl<P: Provider> Relayer<P> {
     /// `result`, of reading `id`'s receipt: a success clears its strikes; a receipt that
     /// does not parse is struck, and charged at its worst after `node_error_ticks` once
     /// the mined count is past its nonce.
-    fn read<T>(
+    fn strike_receipt<T>(
         &self,
         strikes: &mut Strikes,
         id: B256,
