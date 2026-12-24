@@ -592,14 +592,14 @@ impl Ledger {
             true => State::Cancelled,
             false => State::Included,
         };
-        self.set_state(id, to, Some((receipt, charge)), None)?;
-        Ok(())
+        self.set_state(id, to, Some((receipt, charge)), None)
+            .map(drop)
     }
 
     /// `id` failed for `refusal` and sent nothing: its windows get its gas back.
     pub(crate) fn fail(&self, id: B256, refusal: &Refusal) -> Result<(), Error> {
-        self.set_state(id, State::Failed, None, Some(refusal))?;
-        Ok(())
+        self.set_state(id, State::Failed, None, Some(refusal))
+            .map(drop)
     }
 
     /// Move `id` to state `to`, with a receipt and its charge booked in place of the one
@@ -693,20 +693,16 @@ impl Ledger {
         Ok(store_charge(db, id, charge)?)
     }
 
-    /// Drop what is done: a charged row `receipt_lag_blocks` after its block, a failed
+    /// Drop what is done: a charged row `lag` blocks after its own, a failed
     /// one [`FAILED_KEPT`] after it failed, windows that ended and holds that expired.
-    pub(crate) fn prune(
-        &self,
-        head: &Head,
-        receipt_lag_blocks: u64,
-    ) -> Result<(), Error> {
+    pub(crate) fn prune(&self, head: &Head, lag: u64) -> Result<(), Error> {
         let mut db = self.db();
         let tx = db.transaction()?;
         tx.execute(
             "DELETE FROM identities WHERE \
              (loss IS NOT NULL AND block + ?1 <= ?2) \
              OR (status = 'failed' AND at <= unixepoch() - ?3)",
-            params![receipt_lag_blocks, head.number, FAILED_KEPT.as_secs()],
+            params![lag, head.number, FAILED_KEPT.as_secs()],
         )?;
         for table in ["windows", "counted"] {
             tx.execute(
@@ -1022,8 +1018,8 @@ fn hold_client(
 
 /// Release `id`'s hold of its client's IP; its `held_until` stays for a rebook.
 fn unhold_client(db: &Connection, id: B256) -> rusqlite::Result<()> {
-    db.execute("DELETE FROM ip_holds WHERE id = ?1", [&id[..]])?;
-    Ok(())
+    db.execute("DELETE FROM ip_holds WHERE id = ?1", [&id[..]])
+        .map(drop)
 }
 
 /// Store `charge` in `id`'s [`CHARGE`] columns, all NULL for none.

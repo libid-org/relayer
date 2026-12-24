@@ -521,21 +521,7 @@ impl<P: Provider> Relayer<P> {
             return Ok(false);
         };
         for (i, hash) in sent.hashes.iter().enumerate() {
-            // Read as any receipt, which keeps an OP-stack `l1Fee`.
-            let get = self
-                .provider
-                .raw_request("eth_getTransactionReceipt".into(), (hash,));
-            let get: Result<Option<AnyTransactionReceipt>, _> = get.await;
-            let read = |e: alloy::transports::TransportError| match e.is_deser_error() {
-                true => unreadable(e),
-                false => e.into(),
-            };
-            let Some(receipt) = get.map_err(read)? else {
-                continue;
-            };
-            // A pending transaction's, in no block yet.
-            let (Some(block), Some(_)) = (receipt.block_hash, receipt.block_number)
-            else {
+            let Some((block, receipt)) = self.receipt(*hash).await? else {
                 continue;
             };
             if self.ledger.charged_at(id, block)? {
@@ -555,6 +541,25 @@ impl<P: Provider> Relayer<P> {
         Ok(false)
     }
 
+    /// The receipt of `hash` and its block's hash, once it is in one. Read as any
+    /// chain's, which keeps an OP-stack `l1Fee`.
+    async fn receipt(
+        &self,
+        hash: B256,
+    ) -> Result<Option<(B256, AnyTransactionReceipt)>, Error> {
+        let get = self
+            .provider
+            .raw_request("eth_getTransactionReceipt".into(), (hash,));
+        let receipt: Option<AnyTransactionReceipt> =
+            get.await.map_err(|e| match e.is_deser_error() {
+                true => unreadable(e),
+                false => e.into(),
+            })?;
+        // A pending transaction's names no block.
+        let mined = receipt.filter(|r| r.block_number.is_some());
+        Ok(mined.and_then(|r| Some((r.block_hash?, r))))
+    }
+
     /// Resolve `id` from a receipt of any of its transactions. With none, broadcast its
     /// send again until its window ends, never past its deadline, or it no longer runs,
     /// then cancel it. Its nonce when mined with no receipt of ours: another sender's,
@@ -562,14 +567,11 @@ impl<P: Provider> Relayer<P> {
     async fn watch(
         &self,
         ticking: &mut Ticking,
-        &InFlight {
-            id,
-            deadline,
-            refund,
-        }: &InFlight,
+        request: &InFlight,
         head: &Head,
         mined: u64,
     ) -> Result<Option<u64>, Error> {
+        let (id, refund) = (request.id, &request.refund);
         // A receipt that does not parse is returned, to be struck, after the watch.
         let unread = match self
             .resolve(&mut ticking.unread, id, refund.net, head)
@@ -593,13 +595,10 @@ impl<P: Provider> Relayer<P> {
             ticking.since.entry(id).or_insert(head.time);
         }
         let from = ticking.since.get(&id).copied().unwrap_or(sent.signed_at);
-        let late = self.late(from).min(deadline);
+        let late = self.late(from).min(request.deadline);
         let last = sent.last()?;
-        let run = Some((deadline, late));
-        if last.cancel
-            || head.time >= late
-            || !self.broadcast(&last, Some(refund), run, head).await?
-        {
+        let over = last.cancel || head.time >= late;
+        if over || !self.resend(&last, request, head, late).await? {
             self.cancel(id, &last, refund.l1_bound, head).await?;
         }
         unread.map_or(Ok(None), Err)
@@ -620,32 +619,17 @@ impl<P: Provider> Relayer<P> {
         nonce: u64,
         balance: U256,
     ) -> Result<bool, Error> {
-        let Queued {
-            id,
-            tx,
-            wallet,
-            deadline,
-            refund,
-        } = queued;
-        let tx: TransactionRequest = serde_json::from_str(&tx)?;
+        let Queued { id, refund, .. } = queued;
+        let tx: TransactionRequest = serde_json::from_str(&queued.tx)?;
         let (limit, value) = (tx.gas.unwrap_or_default(), tx.value.unwrap_or_default());
         let create = tx.to == Some(self.config.factory.into());
         // A node error here is not the request's, so it counts no strike.
-        let now = gas::l1_fee_bound(&self.provider, &self.config, &tx, limit, head.at());
-        let now = now.await.map_err(refused)?;
-        // The cap the cover pays for at the bound read now and, as stored, at the bound
-        // a rebroadcast is checked against.
-        let covered = refund.for_send.saturating_sub(now) / U256::from(limit);
-        let covered = u128::try_from(covered).unwrap_or(u128::MAX);
-        let cap = tx.max_fee_per_gas.unwrap_or_default().min(covered);
-        let cap = cap.min(head.fee_bound(&self.config));
-        if cap < head.floor || refund.for_send < now {
-            let gas = U256::from(limit) * U256::from(head.floor);
-            let paid = refund.net + value;
-            let required = paid - refund.for_send + gas + now.max(refund.l1_bound);
-            let refund = paid;
-            return self.fail(id, &Refusal::RefundTooLow { refund, required });
-        }
+        let l1 = gas::l1_fee_bound(&self.provider, &self.config, &tx, limit, head.at());
+        let l1 = l1.await.map_err(refused)?;
+        let cap = match self.fee_cap(&tx, &refund, l1, head) {
+            Ok(cap) => cap,
+            Err(refusal) => return self.fail(id, &refusal),
+        };
         let tip = gas::tip(&self.provider, self.config.tip_percentile).await;
         let tx = tx
             .from(self.config.relayer)
@@ -653,24 +637,49 @@ impl<P: Provider> Relayer<P> {
             .max_fee_per_gas(cap)
             .max_priority_fee_per_gas(tip.map_err(refused)?.min(cap));
         let attempt = self.sign(tx, false).await?;
-        let worst = affordable(&attempt.raw, refund.for_send, now)?;
-        if balance < worst + value {
-            let required = worst + value;
+        let worst = affordable(&attempt.raw, refund.for_send, l1)?;
+        let required = worst + value;
+        if balance < required {
             return self.fail(id, &Refusal::RelayerUnderfunded { balance, required });
         }
-        let vouched = vouched(&self.provider, &self.config, wallet, create);
-        let run = self.runs(&attempt.raw, deadline, head, self.late(head.time));
-        if let Err(refusal) = async { vouched.await.and(run.await) }.await {
+        let vouched = vouched(&self.provider, &self.config, queued.wallet, create).await;
+        let late = self.late(head.time);
+        let run = self.runs(&attempt.raw, queued.deadline, head, late).await;
+        if let Err(refusal) = vouched.and(run) {
             return self.strike_send(&mut ticking.send, id, refusal);
         }
         self.ledger.commit(id, &attempt, worst, head)?;
-        match self.broadcast(&attempt, Some(refund), None, head).await {
-            Err(e) => match e.downcast::<Refused>() {
-                Ok(refused) => self.strike_send(&mut ticking.send, id, refused.0),
-                Err(e) => Err(e),
-            },
-            Ok(_) => Ok(false),
+        match self.first_broadcast(&attempt, &refund).await? {
+            Some(refusal) => self.strike_send(&mut ticking.send, id, refusal),
+            None => Ok(false),
         }
+    }
+
+    /// The fee cap `tx` is sent at: the least of its own, what its refund pays for at
+    /// the L1 bound `l1` read now, and the pinned block's fee bound. `RefundTooLow` when
+    /// that is under the floor.
+    #[allow(clippy::result_large_err)] // the `Refusal` that a send fails for
+    fn fee_cap(
+        &self,
+        tx: &TransactionRequest,
+        refund: &Refund,
+        l1: U256,
+        head: &Head,
+    ) -> Result<u128, Refusal> {
+        let limit = U256::from(tx.gas.unwrap_or_default());
+        let paid_for = refund.for_send.saturating_sub(l1) / limit;
+        let paid_for = u128::try_from(paid_for).unwrap_or(u128::MAX);
+        let cap = tx.max_fee_per_gas.unwrap_or_default().min(paid_for);
+        let cap = cap.min(head.fee_bound(&self.config));
+        if cap >= head.floor && refund.for_send >= l1 {
+            return Ok(cap);
+        }
+        let gas = limit * U256::from(head.floor);
+        let paid = refund.net + tx.value.unwrap_or_default();
+        Err(Refusal::RefundTooLow {
+            refund: paid,
+            required: paid - refund.for_send + gas + l1.max(refund.l1_bound),
+        })
     }
 
     /// `refusal` of `id`'s send: a node error that is not deterministic holds the queue
@@ -736,8 +745,10 @@ impl<P: Provider> Relayer<P> {
     ) -> Result<(), Error> {
         let tx = TxEnvelope::decode_2718(&mut &last.raw[..])?;
         if last.cancel && head.base_fee <= tx.max_fee_per_gas() {
-            let again = self.broadcast(last, None, None, head);
-            return again.await.map(drop);
+            if !self.known(last).await? {
+                self.broadcast(last).await;
+            }
+            return Ok(());
         }
         let more = |fee: u128| fee.saturating_mul(11).div_ceil(10);
         let percent = self.config.max_cancel_fee_percent.into();
@@ -761,7 +772,10 @@ impl<P: Provider> Relayer<P> {
         let attempt = self.sign(cancel, true).await?;
         let worst = most(&TxEnvelope::decode_2718(&mut &attempt.raw[..])?, l1);
         self.ledger.commit(id, &attempt, worst, head)?;
-        self.broadcast(&attempt, None, None, head).await.map(drop)
+        if !self.known(&attempt).await? {
+            self.broadcast(&attempt).await;
+        }
+        Ok(())
     }
 
     /// The end of the inclusion window of a send signed at `at`.
@@ -790,52 +804,29 @@ impl<P: Provider> Relayer<P> {
         rerun(&self.provider, &tx, deadline, head.at(), late).await
     }
 
-    /// Broadcast `a` unless the node has it. With `run`, a send's deadline and window
-    /// end, false when a send no longer runs at `head` or the node refuses its run for
-    /// good ([`deterministic`]), to cancel at once. A first send
-    /// the node's pool refuses, naming why ([`pool_refused`]), is uncommitted and queued
-    /// again: pausing sending when a pending transaction of the key holds its nonce, and
-    /// otherwise [`Refused`]. On any other error it stays committed, to be watched.
-    async fn broadcast(
+    /// Broadcast a first send. The node's refusal, when its pool names why
+    /// ([`pool_refused`]): the send is uncommitted and its request queued again. On any
+    /// other error the node may hold it, so it stays committed, to be watched. A
+    /// refusal as a replacement pauses sending: a pending transaction of the key holds
+    /// the nonce.
+    async fn first_broadcast(
         &self,
         a: &Attempt,
-        refund: Option<Refund>,
-        run: Option<(u64, u64)>,
-        head: &Head,
-    ) -> Result<bool, Error> {
-        if let Some(refund) = refund {
-            affordable(&a.raw, refund.for_send, refund.l1_bound)?;
-        }
-        let known = self.provider.get_transaction_by_hash(a.hash).await?;
-        if known.is_some() {
-            return Ok(true);
-        }
-        if let Some((deadline, late)) = run {
-            match self.runs(&a.raw, deadline, head, late).await {
-                Err(Refusal::Node(e)) if !deterministic(&e) => return Err(e.into()),
-                Err(_) => return Ok(false),
-                Ok(()) => {}
-            }
+        refund: &Refund,
+    ) -> Result<Option<Refusal>, Error> {
+        affordable(&a.raw, refund.for_send, refund.l1_bound)?;
+        if self.known(a).await? {
+            return Ok(None);
         }
         let Err(e) = self.provider.send_raw_transaction(&a.raw).await else {
-            return Ok(true);
+            return Ok(None);
         };
-        // The node may hold `a` unless its pool named a refusal and it has no such hash.
-        let first = run.is_none() && !a.cancel;
         let message = e.as_error_resp().map(|r| r.message.to_string());
-        let message = message.filter(|m| first && pool_refused(m));
-        let rejected = match &message {
-            Some(_) => self
-                .provider
-                .get_transaction_by_hash(a.hash)
-                .await?
-                .is_none(),
-            None => false,
-        };
-        let Some(message) = message.filter(|_| rejected) else {
+        let message = message.unwrap_or_default();
+        if !pool_refused(&message) || self.known(a).await? {
             tracing::warn!("broadcast of {} refused, retried next tick: {e}", a.hash);
-            return Ok(true);
-        };
+            return Ok(None);
+        }
         self.ledger.uncommit(a)?;
         if words(&message).iter().any(|w| w == "replacement") {
             self.paused.store(true, Relaxed);
@@ -844,7 +835,43 @@ impl<P: Provider> Relayer<P> {
             return Err(format!("{held}: sending paused").into());
         }
         tracing::warn!("the node refused send {}: {e}", a.hash);
-        Err(Box::new(Refused(refusal(e))))
+        Ok(Some(refusal(e)))
+    }
+
+    /// Broadcast the send `a` of `request` again. False when it no longer runs at `head`
+    /// or at `late`, or the node refuses its run for good ([`deterministic`]).
+    async fn resend(
+        &self,
+        a: &Attempt,
+        request: &InFlight,
+        head: &Head,
+        late: u64,
+    ) -> Result<bool, Error> {
+        let refund = &request.refund;
+        affordable(&a.raw, refund.for_send, refund.l1_bound)?;
+        if self.known(a).await? {
+            return Ok(true);
+        }
+        match self.runs(&a.raw, request.deadline, head, late).await {
+            Err(Refusal::Node(e)) if !deterministic(&e) => return Err(e.into()),
+            Err(_) => return Ok(false),
+            Ok(()) => {}
+        }
+        self.broadcast(a).await;
+        Ok(true)
+    }
+
+    /// Broadcast `a`; when the node refuses it, the next tick tries again.
+    async fn broadcast(&self, a: &Attempt) {
+        if let Err(e) = self.provider.send_raw_transaction(&a.raw).await {
+            tracing::warn!("broadcast of {} refused, retried next tick: {e}", a.hash);
+        }
+    }
+
+    /// The node has `a`.
+    async fn known(&self, a: &Attempt) -> Result<bool, Error> {
+        let found = self.provider.get_transaction_by_hash(a.hash).await?;
+        Ok(found.is_some())
     }
 }
 
@@ -864,17 +891,16 @@ async fn explained<P: Provider>(
     next: u64,
 ) -> Result<(), Error> {
     let in_flight = ledger.hashes_in_flight(mined)?;
-    let below = in_flight.iter().filter(|a| a.0 < mined);
-    let mut unexplained: BTreeSet<_> = below.clone().map(|a| a.0).collect();
-    for (nonce, hashes) in below {
+    let lowest = in_flight.iter().map(|(nonce, _)| *nonce).min();
+    let mut explained = (lowest.unwrap_or(next)..=next).contains(&mined);
+    for (_, hashes) in in_flight.iter().filter(|(nonce, _)| *nonce < mined) {
+        let mut landed = false;
         for hash in hashes {
-            if provider.get_transaction_receipt(*hash).await?.is_some() {
-                unexplained.remove(nonce);
-            }
+            landed |= provider.get_transaction_receipt(*hash).await?.is_some();
         }
+        explained &= landed;
     }
-    let lowest = in_flight.iter().map(|a| a.0).min().unwrap_or(next);
-    if mined < lowest || mined > next || !unexplained.is_empty() {
+    if !explained {
         let drift = format!("nonce drift: mined {mined}, stored next {next}");
         let fix = "start again once the node serves our receipts; if it persists, \
                    inspect the key's nonce, then start on a fresh database file";
@@ -907,18 +933,6 @@ fn l1_fee(receipt: &AnyTransactionReceipt) -> Result<U256, Error> {
 fn refused(refusal: Refusal) -> Error {
     format!("{refusal:?}").into()
 }
-
-/// A first send the node answered with an error and holds no trace of, uncommitted.
-#[derive(Debug)]
-struct Refused(Refusal);
-
-impl fmt::Display for Refused {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.0)
-    }
-}
-
-impl std::error::Error for Refused {}
 
 /// A receipt or attempt that does not parse, struck as a node error on a run is.
 #[derive(Debug)]
