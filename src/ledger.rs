@@ -1,6 +1,9 @@
-//! The ledger: one SQLite row per genesis identity, holding its request, its signed
-//! send and cancels, and what it cost and repaid; the key's next nonce; the
-//! identities' debts; and the windows and holds that bound what is sponsored.
+//! The relayer's database. One row per genesis identity holds its last request: the
+//! transaction to send, what was signed for it, and what that cost. Beside the rows are
+//! the key's next nonce, what each identity owes, and how much gas was sponsored.
+//!
+//! A receipt can move to another block or vanish in a reorg. So a row's [`Charge`] is
+//! never added to: booking one takes back the one before it.
 
 use std::{
     collections::{
@@ -67,76 +70,76 @@ use crate::{
     Error,
 };
 
-/// How long a failed request stays readable, unless its identity's next request
-/// replaces it.
+/// How long a failed request can still be read, unless its identity's next request takes
+/// the row.
 const FAILED_KEPT: Duration = Duration::from_secs(3600);
 
-/// The windows of an identity's session batches' gas.
+/// The `dimension` of an identity's gas windows.
 const NODE_GAS: &str = "node-gas";
 
-/// The windows of a client IP's batches' gas.
+/// The `dimension` of a client IP's gas windows.
 const IP_GAS: &str = "ip-gas";
 
-/// The schema version, `PRAGMA user_version`, a database must have.
+/// The schema version a database must have, in `PRAGMA user_version`.
 const VERSION: i32 = 12;
 
 /// The tables, created in a new database.
 const SCHEMA: &str = include_str!("schema.sql");
 
-/// A landed row whose charge is not yet booked.
+/// A row that landed and is not charged yet.
 const UNCHARGED: &str = "status IN ('included', 'cancelled') AND loss IS NULL";
 
-/// A row in flight at the key's mined count `?1`: sent, or ended at a nonce the count
-/// no longer covers.
+/// A row in flight when `?1` transactions of the key are mined: it is sent, or it landed
+/// at a nonce that a reorg took back.
 const IN_FLIGHT: &str =
     "status = 'sent' OR (status IN ('included', 'cancelled') AND nonce >= ?1)";
 
-/// What a request's refund pays for.
+/// What a request's refund pays for. R is what the batch pays the relayer, and `value` is
+/// what the relayer sends along with it.
 #[derive(Clone, Copy)]
 pub(crate) struct Refund {
-    /// `R - value`: all it pays the relayer.
+    /// `R - value`.
     pub(crate) net: U256,
-    /// What of `net` pays for the send: less the debt it repays and the surcharge.
+    /// What is left of `net` for the send, after the debt it repays and the surcharge.
     pub(crate) for_send: U256,
-    /// The L1 fee bound the request was checked at.
+    /// The L1 fee bound the request was checked with.
     pub(crate) l1_bound: U256,
 }
 
-/// A queued request.
 pub(crate) struct Queued {
     pub(crate) id: B256,
-    /// Its transaction, as JSON.
+    /// The transaction to send, as JSON.
     pub(crate) tx: String,
     pub(crate) wallet: Address,
     pub(crate) deadline: u64,
     pub(crate) refund: Refund,
 }
 
-/// A request in flight.
 pub(crate) struct InFlight {
     pub(crate) id: B256,
     pub(crate) deadline: u64,
     pub(crate) refund: Refund,
 }
 
-/// What a landed transaction of a row cost the relayer and repaid it.
+/// What a landed transaction cost the relayer, and what came back.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Charge {
-    /// Its gas and L1 fee, with the value fronted when its refund was skipped.
+    /// Its gas and L1 fee. Also the value it sent along, when the batch ran without its
+    /// refund.
     pub(crate) spent: U256,
-    /// R less the value its send fronted when its refund landed, else 0.
+    /// R less the value it sent along; 0 without a refund.
     pub(crate) refunded: U256,
-    /// What of it its identity owes: `spent - refunded`, or 0 for the relayer's own.
+    /// What its identity owes for it; 0 when the relayer bears it.
     pub(crate) loss: U256,
-    /// Its send landed, reverted or not, with no refund since the send's pinned block.
+    /// The send landed, reverted or not, and no refund came.
     pub(crate) unpaid: bool,
-    /// The relayer cannot tell what landed: the debt its row was admitted to repay is
-    /// taken as repaid.
+    /// The relayer cannot tell what landed. The debt that the request was to repay then
+    /// counts as repaid.
     pub(crate) unattributed: bool,
 }
 
 impl Charge {
-    /// A charge its identity owes.
+    /// Its identity owes what the refund did not cover.
     pub(crate) fn owed(spent: U256, refunded: U256, unpaid: bool) -> Self {
         let loss = spent.saturating_sub(refunded);
         Self {
@@ -148,8 +151,7 @@ impl Charge {
         }
     }
 
-    /// A charge the relayer bears, an unrefunded or unread cancel's: the ledger's spent
-    /// alone.
+    /// The relayer bears it.
     pub(crate) fn borne(spent: U256) -> Self {
         Self {
             spent,
@@ -157,8 +159,7 @@ impl Charge {
         }
     }
 
-    /// A charge the relayer bears as it cannot tell what landed, which clears the debt
-    /// its row was admitted to repay.
+    /// The relayer bears it, as it cannot tell what landed.
     pub(crate) fn unattributed(spent: U256) -> Self {
         Self {
             unattributed: true,
@@ -166,7 +167,8 @@ impl Charge {
         }
     }
 
-    /// What it books for a row that owed `owed`, a repay when `repay`.
+    /// What it changes in the books. `owed` is the debt that its request was to repay,
+    /// and `repay` is whether there was any.
     fn effect(&self, owed: U256, repay: bool) -> Effect {
         let refunded = !self.refunded.is_zero();
         Effect {
@@ -184,20 +186,20 @@ impl Charge {
     }
 }
 
-/// What a row's charge adds to the ledger and to its identity.
+/// What a charge changes in the ledger's totals and for its identity.
 #[derive(Debug, Default)]
 struct Effect {
-    /// To the ledger's spent.
+    /// Added to the total spent.
     spent: U256,
-    /// To the ledger's repaid.
+    /// Added to the total repaid.
     repaid: U256,
-    /// To its identity's debt.
+    /// Added to the identity's debt.
     raised: U256,
-    /// From its identity's debt.
+    /// Taken off the identity's debt.
     cleared: U256,
-    /// To its identity's count of refunded rows.
+    /// Added to the identity's count of refunded requests.
     repays: i64,
-    /// To its identity's count of repays that ran unpaid.
+    /// Added to the identity's count of repays that brought no refund.
     failed_repays: i64,
 }
 
@@ -212,7 +214,7 @@ pub(crate) enum State {
 }
 
 impl State {
-    /// The text it is stored and answered as.
+    /// The status as stored, which the API answers too.
     pub(crate) fn text(self) -> &'static str {
         match self {
             Self::Queued => "queued",
@@ -238,14 +240,13 @@ pub enum Status {
         /// The batch reverted.
         reverted: bool,
     },
-    /// Replaced by a cancel that landed; not queued again.
+    /// Replaced by a cancel that landed. It is not queued again.
     Cancelled,
-    /// Refused before or at its first broadcast, or charged at its worst as `Node` when
-    /// its receipt did not parse.
+    /// Refused before or at its first broadcast. Or its receipt did not parse, as `Node`.
     Failed(Refusal),
 }
 
-/// A request's status and its transactions in the order they were signed.
+/// A request's status and the transactions signed for it.
 #[derive(Debug)]
 pub struct Report {
     /// Where the request stands.
@@ -254,7 +255,7 @@ pub struct Report {
     pub tx_hashes: Vec<B256>,
 }
 
-/// A signed transaction, committed at its nonce before it is broadcast.
+/// A signed transaction. It is committed at its nonce before it is broadcast.
 pub(crate) struct Attempt {
     pub(crate) hash: B256,
     pub(crate) nonce: u64,
@@ -263,7 +264,7 @@ pub(crate) struct Attempt {
 }
 
 impl Attempt {
-    /// The stored `raw`, a cancel when `cancel`.
+    /// Decode the stored `raw`.
     pub(crate) fn read(raw: Bytes, cancel: bool) -> Result<Self, Error> {
         let tx = TxEnvelope::decode_2718(&mut &raw[..])?;
         Ok(Self {
@@ -275,22 +276,22 @@ impl Attempt {
     }
 }
 
-/// A row's signed transactions.
+/// What was signed for a row.
 pub(crate) struct Sent {
     pub(crate) nonce: u64,
-    /// The send's, then each cancel's.
+    /// The send's hash, then each cancel's.
     pub(crate) hashes: Vec<B256>,
     pub(crate) send: Bytes,
-    /// The last cancel signed.
+    /// The last cancel.
     pub(crate) cancel: Option<Bytes>,
-    /// The time of the block the send was signed at.
+    /// The time of the block the send was checked at.
     pub(crate) signed_at: u64,
-    /// The hash of that block.
+    /// That block's hash.
     pub(crate) pinned: B256,
 }
 
 impl Sent {
-    /// The last transaction signed: the last cancel, or the send.
+    /// The transaction signed last.
     pub(crate) fn last(&self) -> Result<Attempt, Error> {
         match &self.cancel {
             Some(cancel) => Attempt::read(cancel.clone(), true),
@@ -299,20 +300,20 @@ impl Sent {
     }
 }
 
-/// The ledger's database, locked while it is open.
+/// The database, locked against other relayers while it is open.
 pub(crate) struct Ledger {
     db: Mutex<Connection>,
-    /// The gas windows of an identity's session batches.
+    /// The limits on the gas of an identity's session batches.
     per_node: WindowLimits,
-    /// The gas windows of a client IP's batches.
+    /// The limits on the gas of a client IP's batches.
     per_ip: Option<WindowLimits>,
-    /// How long an unpaid charge holds its client's IP.
+    /// How long a batch that brought no refund holds its client IP.
     loss_hold: Duration,
     _lock: File,
 }
 
 impl Ledger {
-    /// Lock and open the database at `db`, creating its tables when it is new.
+    /// Lock and open the database at `db`. A new one gets its tables.
     pub(crate) fn open(db: &Path, config: &Config) -> Result<Self, Error> {
         let mut lock = db.as_os_str().to_owned();
         lock.push(".lock");
@@ -348,7 +349,7 @@ impl Ledger {
         })
     }
 
-    /// The next nonce: `mined`, stored, in a new database.
+    /// The nonce of the next send. A new database starts at `mined`.
     pub(crate) fn start_at(&self, mined: u64) -> Result<u64, Error> {
         let db = self.db();
         let next = db
@@ -360,12 +361,12 @@ impl Ledger {
         Ok(next.unwrap_or(mined))
     }
 
-    /// The next nonce to sign at.
+    /// The nonce of the next send.
     pub(crate) fn next_nonce(&self) -> Result<u64, Error> {
         Ok(self.db().query_row("SELECT next FROM nonce", [], first)?)
     }
 
-    /// The hashes of the sends in flight at the mined count.
+    /// The hash of each send in flight.
     pub(crate) fn sends_in_flight(&self, mined: u64) -> Result<BTreeSet<B256>, Error> {
         let sql = format!("SELECT send FROM identities WHERE {IN_FLIGHT}");
         let sends = rows(&self.db(), &sql, [mined], |r| r.get::<_, Vec<u8>>(0))?;
@@ -373,7 +374,7 @@ impl Ledger {
         sends.into_iter().map(hash).collect()
     }
 
-    /// The nonce of each row in flight at the mined count, and its transactions' hashes.
+    /// The nonce of each row in flight, and the hashes of all its transactions.
     pub(crate) fn hashes_in_flight(
         &self,
         mined: u64,
@@ -383,23 +384,24 @@ impl Ledger {
         rows(&self.db(), &sql, [mined], row)
     }
 
-    /// What the relayer asks of `identity` now, or why the ledger did not answer.
+    /// What the relayer asks of `identity` now. The error names the ledger.
     pub(crate) fn terms(&self, identity: Identity) -> Result<Terms, String> {
         terms(&self.db(), identity).map_err(|e| format!("the ledger: {e}"))
     }
 
-    /// `id`'s state when it is stored and has not failed.
+    /// The state of `id`, if it is stored and has not failed.
     #[allow(clippy::result_large_err)] // the `Refusal` that `relay` returns
     pub(crate) fn stored(&self, id: B256) -> Result<Option<State>, Refusal> {
         stored(&self.db(), id)
     }
 
-    /// Store `checked` as `id`, queued in its identity's row owing the identity's debt
-    /// as it stands, in one transaction with its gas counted in its windows, unless
-    /// [`admit`] now answers for it, its identity's terms refuse it or grew past what it
-    /// repays, its client's IP is held
-    /// for an identity that never repaid, or a window has no room for its gas: its
-    /// identity's for a session batch, its client's for any.
+    /// Queue `checked` as `id` in its identity's row, and count its gas. A session batch
+    /// counts in its identity's windows, and any batch in its client's.
+    ///
+    /// Time has passed since the request was checked, so [`admit`] and the identity's
+    /// terms are asked again, in the transaction that writes the row. Refused when the
+    /// row is taken, the debt grew past what the refund repays, the client's IP is held,
+    /// or a window has no room.
     #[allow(clippy::result_large_err)] // the `Refusal` that `relay` returns
     pub(crate) fn queue(
         &self,
@@ -426,7 +428,7 @@ impl Ledger {
             unheld(&db, client, checked.identity, now)?;
         }
         let gas = checked.tx.gas.unwrap_or_default();
-        // Counts of an earlier attempt of the same id stay spent.
+        // What an earlier attempt of this id counted stays spent.
         let forget = "DELETE FROM counted WHERE id = ?1";
         db.execute(forget, [&id[..]]).map_err(ledger_failure)?;
         if checked.kind.windowed() {
@@ -461,7 +463,7 @@ impl Ledger {
         Ok(self.db().query_row(&sql, [], row).optional()?)
     }
 
-    /// The requests in flight at the mined count.
+    /// The requests in flight when `mined` transactions of the key are mined.
     pub(crate) fn in_flight(&self, mined: u64) -> Result<Vec<InFlight>, Error> {
         let sql =
             format!("SELECT id, deadline, {REFUND} FROM identities WHERE {IN_FLIGHT}");
@@ -475,13 +477,13 @@ impl Ledger {
         rows(&self.db(), &sql, [mined], row)
     }
 
-    /// The [`UNCHARGED`] requests: id, `R - value`.
+    /// The requests that landed and are not charged yet: id and `R - value`.
     pub(crate) fn uncharged(&self) -> Result<Vec<(B256, U256)>, Error> {
         let sql = format!("SELECT id, net FROM identities WHERE {UNCHARGED}");
         rows(&self.db(), &sql, [], |r| Ok((b256(r, 0)?, u256(r, 1)?)))
     }
 
-    /// `id`'s signed transactions, once sent.
+    /// What was signed for `id`, once it was sent.
     pub(crate) fn sent(&self, id: B256) -> Result<Option<Sent>, Error> {
         let sql =
             "SELECT nonce, hashes, send, cancel, signed_at, pinned FROM identities \
@@ -499,14 +501,14 @@ impl Ledger {
         Ok(self.db().query_row(sql, [&id[..]], row).optional()?)
     }
 
-    /// The nonce `id` was sent at, if it was.
+    /// The nonce `id` was sent at.
     pub(crate) fn nonce(&self, id: B256) -> Result<Option<u64>, Error> {
         let sql = "SELECT nonce FROM identities WHERE id = ?1";
         let nonce = self.db().query_row(sql, [&id[..]], first).optional()?;
         Ok(nonce.flatten())
     }
 
-    /// `id`'s charge is booked for its receipt in `block`.
+    /// Whether `id` is charged for its receipt in `block`.
     pub(crate) fn charged_at(&self, id: B256, block: B256) -> Result<bool, Error> {
         let sql = "SELECT count(*) FROM identities \
                    WHERE id = ?1 AND block_hash = ?2 AND loss IS NOT NULL";
@@ -514,8 +516,9 @@ impl Ledger {
         Ok(self.db().query_row(sql, at, first::<u64>)? == 1)
     }
 
-    /// Store `a`, signed at `head`, with the row's worst raised to `worst`, and the next
-    /// nonce past it, in one transaction; a send marks `id` sent, pinned at `head`.
+    /// Store the signed `a`, before it is broadcast, and move the next nonce past it.
+    /// `worst` is the most it can cost; the row keeps the highest of its transactions.
+    /// `head` is the block the send was checked at.
     pub(crate) fn commit(
         &self,
         id: B256,
@@ -555,8 +558,8 @@ impl Ledger {
         Ok(tx.commit()?)
     }
 
-    /// Undo [`Self::commit`] of a first send: drop it, free its nonce, queue its row
-    /// again.
+    /// Undo [`Self::commit`] of a first send that the node refused: its nonce is free and
+    /// its request queued again.
     pub(crate) fn uncommit(&self, a: &Attempt) -> Result<(), Error> {
         let mut db = self.db();
         let tx = db.transaction()?;
@@ -573,14 +576,14 @@ impl Ledger {
         Ok(tx.commit()?)
     }
 
-    /// `id` is in flight again, its receipt gone and its charge taken back; false when
-    /// it already was.
+    /// Put `id` in flight without a receipt or a charge, as after a reorg. False when it
+    /// already was.
     pub(crate) fn back_in_flight(&self, id: B256) -> Result<bool, Error> {
         self.set_state(id, State::Sent, None, None)
     }
 
-    /// `id` landed with `receipt`, of its send or of a `cancel`: its `charge`, once
-    /// known, is booked in place of the one before.
+    /// Record `id`'s receipt, of its send or of a cancel. `charge` is `None` while it is
+    /// not known.
     pub(crate) fn land(
         &self,
         id: B256,
@@ -596,14 +599,15 @@ impl Ledger {
             .map(drop)
     }
 
-    /// `id` failed for `refusal` and sent nothing: its windows get its gas back.
+    /// Fail `id`, which sent nothing: its gas goes back to its windows.
     pub(crate) fn fail(&self, id: B256, refusal: &Refusal) -> Result<(), Error> {
         self.set_state(id, State::Failed, None, Some(refusal))
             .map(drop)
     }
 
-    /// Move `id` to state `to`, with a receipt and its charge booked in place of the one
-    /// before, or a failure; the row's time when the state changes, and whether it did.
+    /// Move `id` to the state `to`. The receipt, charge and failure given replace the
+    /// ones stored, so leaving them out takes them back. False when it was in that state
+    /// already.
     fn set_state(
         &self,
         id: B256,
@@ -634,9 +638,9 @@ impl Ledger {
         Ok(was != to)
     }
 
-    /// Charge `id` unattributed at its stored worst, the most its send or a cancel costs
-    /// in gas and L1 fee: a landed send to a vouched wallet loses none of the value it
-    /// fronts, and a cancel sends none. With no receipt recorded, it fails as `Node`.
+    /// Charge `id` the most it can have cost, as its receipt does not parse. That leaves
+    /// out the value sent along: a wallet that the contracts vouch for does not lose it.
+    /// The request fails as `Node`, unless a receipt was recorded before.
     pub(crate) fn charge_worst(&self, id: B256, e: &Error) -> Result<(), Error> {
         let unread = Refusal::Node(format!("its receipt does not parse: {e}"));
         let (failure, detail) = encode_failure(&unread);
@@ -656,9 +660,9 @@ impl Ledger {
         Ok(db.commit()?)
     }
 
-    /// Book `charge` as `id`'s in place of the one booked before: the [`Effect`] of
-    /// the new less the old's on its identity and the ledger, its client's IP held
-    /// when it is unpaid and released when it is paid, and the row's charge.
+    /// Book `charge` for `id` in place of the one booked before: the old one's effect is
+    /// taken back as the new one's is added. An unpaid charge holds its client's IP, and
+    /// any other releases it. Without a charge the hold stays.
     fn book(
         &self,
         db: &Connection,
@@ -693,8 +697,8 @@ impl Ledger {
         Ok(store_charge(db, id, charge)?)
     }
 
-    /// Drop what is done: a charged row `lag` blocks after its own, a failed
-    /// one [`FAILED_KEPT`] after it failed, windows that ended and holds that expired.
+    /// Drop what is done: charged rows `lag` blocks after their receipt, failed ones
+    /// after [`FAILED_KEPT`], and the windows and holds that ended.
     pub(crate) fn prune(&self, head: &Head, lag: u64) -> Result<(), Error> {
         let mut db = self.db();
         let tx = db.transaction()?;
@@ -716,7 +720,7 @@ impl Ledger {
         Ok(tx.commit()?)
     }
 
-    /// `id`'s status and its transactions, when it is stored.
+    /// The status of `id` and its transactions, if it is stored.
     pub(crate) fn report(&self, id: B256) -> Result<Option<Report>, Error> {
         let sql = "SELECT status, block, reverted, failure, detail, hashes \
                    FROM identities WHERE id = ?1";
@@ -739,14 +743,14 @@ impl Ledger {
         Ok(self.db().query_row(sql, [&id[..]], row).optional()?)
     }
 
-    /// How long the oldest queued or sent request has stood so, in seconds.
+    /// How many seconds the oldest queued or sent request has been in that state.
     pub(crate) fn oldest_in_flight(&self) -> Result<Option<u64>, Error> {
         let sql = "SELECT max(0, unixepoch() - min(at)) FROM identities \
                    WHERE status IN ('queued', 'sent')";
         Ok(self.db().query_row(sql, [], first)?)
     }
 
-    /// The identities' losses not yet repaid.
+    /// What all identities owe.
     pub(crate) fn debt(&self) -> Result<U256, Error> {
         debt(&self.db())
     }
@@ -756,7 +760,7 @@ impl Ledger {
     }
 }
 
-/// `conn`, the ledger at `db`, has the schema version [`VERSION`].
+/// Check that the database at `db` has the schema version [`VERSION`].
 pub(crate) fn versioned(conn: &Connection, db: &Path) -> Result<(), Error> {
     let version: i32 = conn.query_row("PRAGMA user_version", [], first)?;
     if version != VERSION {
@@ -769,7 +773,7 @@ pub(crate) fn versioned(conn: &Connection, db: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// What the relayer asks of `identity` in `db` now.
+/// What the relayer asks of `identity` now.
 fn terms(db: &Connection, (platform, id_node): Identity) -> rusqlite::Result<Terms> {
     let (spent, repaid) = ledger(db)?;
     let sql =
@@ -786,18 +790,18 @@ fn terms(db: &Connection, (platform, id_node): Identity) -> rusqlite::Result<Ter
     })
 }
 
-/// The ledger's spent and repaid.
+/// The totals spent and repaid.
 pub(crate) fn ledger(db: &Connection) -> rusqlite::Result<(U256, U256)> {
     let sql = "SELECT spent, repaid FROM ledger";
     db.query_row(sql, [], |r| Ok((u256(r, 0)?, u256(r, 1)?)))
 }
 
-/// The identities' losses not yet repaid: the ledger's total of their debts.
+/// The total of the identities' debts.
 pub(crate) fn debt(db: &Connection) -> Result<U256, Error> {
     Ok(db.query_row("SELECT debt FROM ledger", [], |r| u256(r, 0))?)
 }
 
-/// `id`'s state when it is stored and has not failed.
+/// The state of `id`, if it is stored and has not failed.
 #[allow(clippy::result_large_err)] // the `Refusal` that `relay` returns
 fn stored(db: &Connection, id: B256) -> Result<Option<State>, Refusal> {
     let sql = "SELECT status FROM identities WHERE id = ?1";
@@ -807,9 +811,8 @@ fn stored(db: &Connection, id: B256) -> Result<Option<State>, Refusal> {
         .filter(|s| *s != State::Failed))
 }
 
-/// [`stored`], or room for `id` in `identity`'s row: none, or a failed one.
-/// `IdentityBusy` while another request of the identity is queued, sent, or charged
-/// and not yet dropped.
+/// Check that `identity`'s row is free for `id`: there is none, or a failed one.
+/// `IdentityBusy` when another request has it. When `id` itself is stored, its state.
 #[allow(clippy::result_large_err)] // the `Refusal` that `relay` returns
 fn admit(
     db: &Connection,
@@ -847,8 +850,7 @@ fn unheld(
     }
 }
 
-/// Store `checked` as `id`, its transaction `tx`, queued in its identity's row, in place
-/// of a failed one.
+/// Write the queued row, over a failed one.
 fn insert_queued(
     db: &Connection,
     id: B256,
@@ -881,8 +883,8 @@ fn insert_queued(
     Ok(())
 }
 
-/// Count `gas` of request `id` in each of `key`'s `dimension` windows `now` falls in,
-/// unless one has no room for it: `WindowFull` until that window ends.
+/// Count `gas` in each of `key`'s windows that is open at `now`, and note it for
+/// [`release`]. `WindowFull` when one has no room.
 #[allow(clippy::result_large_err)] // the `Refusal` that `relay` returns
 fn count(
     db: &Connection,
@@ -920,7 +922,7 @@ fn count(
     Ok(())
 }
 
-/// Take the gas [`count`] counted for `id` back out of its windows.
+/// Take back the gas that [`count`] counted for `id`.
 fn release(db: &Connection, id: B256) -> rusqlite::Result<()> {
     db.execute(
         "UPDATE windows SET units = max(windows.units - c.units, 0) FROM counted c \
@@ -933,8 +935,8 @@ fn release(db: &Connection, id: B256) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Apply `new` less `old` to `node`'s debt and repay counts: its debt before and
-/// after.
+/// Move `node`'s debt and counts from `old`'s effect to `new`'s. Returns its debt before
+/// and after.
 fn book_node(
     db: &Connection,
     (platform, id_node): Identity,
@@ -964,8 +966,8 @@ fn book_node(
     Ok((was, debt))
 }
 
-/// Apply `new` less `old` to the ledger's spent and repaid, and an identity's debt
-/// moving from `was` to `now` to its total.
+/// Move the totals from `old`'s effect to `new`'s, and the total debt by an identity's
+/// move from `was` to `now`.
 fn book_ledger(
     db: &Connection,
     old: &Effect,
@@ -985,7 +987,7 @@ fn book_ledger(
     Ok(())
 }
 
-/// `value` with `old`'s rise and fall taken back and `new`'s applied.
+/// `value` with the old rise and fall taken back, and the new ones applied.
 fn rebook(
     value: U256,
     (old_up, old_down): (U256, U256),
@@ -995,7 +997,8 @@ fn rebook(
     value.saturating_sub(old_up.saturating_add(down))
 }
 
-/// Hold `client`'s IP, as `id`'s hold, until `loss_hold` past its first unpaid charge.
+/// Hold `client`'s IP for `loss_hold` from `id`'s first unpaid charge. Booking one again
+/// does not extend it.
 fn hold_client(
     db: &Connection,
     id: B256,
@@ -1016,13 +1019,13 @@ fn hold_client(
     Ok(())
 }
 
-/// Release `id`'s hold of its client's IP; its `held_until` stays for a rebook.
+/// Release `id`'s hold. `held_until` stays, for the next unpaid charge of the row.
 fn unhold_client(db: &Connection, id: B256) -> rusqlite::Result<()> {
     db.execute("DELETE FROM ip_holds WHERE id = ?1", [&id[..]])
         .map(drop)
 }
 
-/// Store `charge` in `id`'s [`CHARGE`] columns, all NULL for none.
+/// Write `charge` in the [`CHARGE`] columns; NULL in all of them for none.
 fn store_charge(
     db: &Connection,
     id: B256,
@@ -1042,8 +1045,8 @@ fn store_charge(
     Ok(())
 }
 
-/// The rows by status, an included one whose batch reverted as `reverted`; and the
-/// [`UNCHARGED`] rows.
+/// How many rows have each status, reverted batches apart, and how many landed ones are
+/// not charged yet.
 pub(crate) fn counts(db: &Connection) -> Result<(BTreeMap<String, u64>, u64), Error> {
     let sql = "SELECT CASE WHEN reverted THEN 'reverted' ELSE status END, count(*) \
                FROM identities GROUP BY 1";
@@ -1053,7 +1056,7 @@ pub(crate) fn counts(db: &Connection) -> Result<(BTreeMap<String, u64>, u64), Er
     Ok((statuses.into_iter().collect(), pending))
 }
 
-/// A failure as stored: its name and its fields, a node error's text redacted.
+/// A failure as stored: its name and its fields. A node error's text is redacted.
 fn encode_failure(refusal: &Refusal) -> (&'static str, Vec<u8>) {
     let words = |a: &U256, b: &U256| [word(*a), word(*b)].concat();
     let detail = match refusal {
@@ -1067,7 +1070,7 @@ fn encode_failure(refusal: &Refusal) -> (&'static str, Vec<u8>) {
     (refusal.name(), detail)
 }
 
-/// The failure [`encode_failure`] stored: what a send refuses.
+/// The failure that [`encode_failure`] stored. It knows the ones a send can fail for.
 fn decode_failure(name: &str, detail: Option<Vec<u8>>) -> Refusal {
     let detail = detail.unwrap_or_default();
     let word =
@@ -1093,10 +1096,10 @@ fn decode_failure(name: &str, detail: Option<Vec<u8>>) -> Refusal {
     }
 }
 
-/// The columns [`refund`] reads.
+/// The columns that [`refund`] reads.
 const REFUND: &str = "net, l1, owed, surcharge";
 
-/// The refund in the [`REFUND`] columns from `i`.
+/// The refund in the [`REFUND`] columns, from column `i`.
 fn refund(row: &Row, i: usize) -> rusqlite::Result<Refund> {
     let net = u256(row, i)?;
     let (owed, surcharge) = (u256(row, i + 2)?, u256(row, i + 3)?);
@@ -1107,10 +1110,10 @@ fn refund(row: &Row, i: usize) -> rusqlite::Result<Refund> {
     })
 }
 
-/// The columns [`booked`] reads: a row's charge, all NULL until it is booked.
+/// The columns of a row's charge, all NULL until it is booked.
 const CHARGE: &str = "spent, refunded, loss, unpaid, unattributed";
 
-/// The charge booked in the [`CHARGE`] columns from `i`.
+/// The charge in the [`CHARGE`] columns, from column `i`.
 fn booked(row: &Row, i: usize) -> rusqlite::Result<Option<Charge>> {
     let Some(unpaid) = row.get::<_, Option<bool>>(i + 3)? else {
         return Ok(None);
@@ -1157,7 +1160,7 @@ fn state(row: &Row, i: usize) -> rusqlite::Result<State> {
     })
 }
 
-/// The hashes stored end to end in column `i`, none when it is NULL.
+/// The hashes stored one after another in column `i`; none when it is NULL.
 fn hashes(row: &Row, i: usize) -> rusqlite::Result<Vec<B256>> {
     let stored = row.get::<_, Option<Vec<u8>>>(i)?.unwrap_or_default();
     Ok(stored.chunks(32).map(B256::from_slice).collect())
@@ -1167,7 +1170,7 @@ pub(crate) fn u256(row: &Row, i: usize) -> rusqlite::Result<U256> {
     Ok(U256::from_be_slice(&row.get::<_, Vec<u8>>(i)?))
 }
 
-/// `value` as a stored 32-byte word.
+/// `value` as stored: 32 bytes, big-endian.
 fn word(value: U256) -> [u8; 32] {
     value.to_be_bytes()
 }

@@ -1,16 +1,16 @@
-//! What a node's error text says about a transaction it refused.
+//! Reads what a node's error text says about a transaction that it refused.
 
 use crate::check::answered;
 
-/// Words of a pool's refusal that the same send meets again: fees, gas, funds, or a
-/// transaction over the node's size.
+/// Words of a refusal that will not pass: the same transaction fails again on its fees,
+/// gas, funds or size.
 const FOR_GOOD: [&str; 4] = ["fee", "gas", "funds", "oversized"];
 
-/// Words of a pool's refusal that may pass: a replacement, an underpriced send, or one
-/// too cheap to compete in a full pool.
+/// Words of a refusal that may pass: the nonce is taken by a pending transaction, or the
+/// price is too low for the pool as it is now.
 const FOR_NOW: [&str; 3] = ["replacement", "underpriced", "compete"];
 
-/// The lowercase words of `message`, a camelCase one split at each capital.
+/// The words of `message` in lowercase. A camelCase word is split at its capitals.
 pub(crate) fn words(message: &str) -> Vec<String> {
     let mut spaced = String::with_capacity(message.len());
     let mut lower = false;
@@ -28,10 +28,11 @@ pub(crate) fn words(message: &str) -> Vec<String> {
         .collect()
 }
 
-/// A node's answer that names a refusal of its pool, in whole words: [`FOR_GOOD`],
-/// [`FOR_NOW`], "under priced" (`UnderPriced`), or a pool that "is full". Not "nonce
-/// too low", which a gateway that sends again answers for a send it landed, nor a rate
-/// limit.
+/// Whether the node's pool refused a transaction and said why, which means that it does
+/// not hold it.
+///
+/// "nonce too low" does not count: a gateway that sends twice answers it for a
+/// transaction that it landed. Nor does a rate limit.
 pub(crate) fn pool_refused(message: &str) -> bool {
     let words = words(message);
     let named = |w: &String| FOR_GOOD.contains(&&w[..]) || FOR_NOW.contains(&&w[..]);
@@ -39,8 +40,8 @@ pub(crate) fn pool_refused(message: &str) -> bool {
     words.iter().any(named) || words.windows(2).any(pair)
 }
 
-/// A node error that the same run or send meets again: an error response naming
-/// [`FOR_GOOD`] in whole words and no [`FOR_NOW`] one.
+/// Whether the same run or send would fail again: the node answered with a [`FOR_GOOD`]
+/// word and no [`FOR_NOW`] one.
 pub(crate) fn deterministic(e: &str) -> bool {
     let Some(message) = answered(e) else {
         return false;
