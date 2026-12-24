@@ -70,9 +70,10 @@ use crate::{
     ledger::{
         Attempt,
         Charge,
-        Cover,
+        InFlight,
         Ledger,
         Queued,
+        Refund,
         Sent,
     },
     node_error::{
@@ -243,8 +244,7 @@ impl<P: Provider> Relayer<P> {
         }
         let terms = |identity| self.ledger.terms(identity);
         let checked = request.check_with(p, c, terms).await?;
-        self.ledger
-            .queue(id, wallet, &checked, message.deadline.to(), client)
+        self.ledger.queue(id, &checked, client)
     }
 
     /// [`Self::step`] within `tick_timeout`. Past it the tick is dropped where it
@@ -277,12 +277,11 @@ impl<P: Provider> Relayer<P> {
         let in_flight = self.ledger.in_flight(mined)?;
         ticking
             .since
-            .retain(|id, _| in_flight.iter().any(|(i, ..)| i == id));
-        for (id, deadline, net, cover) in in_flight {
-            let watched = self
-                .watch(&mut ticking, (id, deadline, net, cover), &head, mined)
-                .await;
-            if let Some(Some(n)) = self.read(&mut ticking.receipt, id, watched, mined)? {
+            .retain(|id, _| in_flight.iter().any(|r| r.id == *id));
+        for request in in_flight {
+            let watched = self.watch(&mut ticking, &request, &head, mined).await;
+            let read = self.read(&mut ticking.receipt, request.id, watched, mined)?;
+            if let Some(Some(n)) = read {
                 missing.insert(n, *ticking.missing.get(&n).unwrap_or(&head.number));
             }
         }
@@ -353,7 +352,7 @@ impl<P: Provider> Relayer<P> {
             }
         }
         while let Some(queued) = self.ledger.queued()? {
-            let id = queued.0;
+            let id = queued.id;
             let failed = self
                 .send(&mut ticking, queued, &head, next, balance)
                 .await?;
@@ -517,12 +516,19 @@ impl<P: Provider> Relayer<P> {
     async fn watch(
         &self,
         ticking: &mut Ticking,
-        (id, deadline, net, cover): (B256, u64, U256, Cover),
+        &InFlight {
+            id,
+            deadline,
+            refund,
+        }: &InFlight,
         head: &Head,
         mined: u64,
     ) -> Result<Option<u64>, Error> {
         // A receipt that does not parse is returned, to be struck, after the watch.
-        let unread = match self.resolve(&mut ticking.unread, id, net, head).await {
+        let unread = match self
+            .resolve(&mut ticking.unread, id, refund.net, head)
+            .await
+        {
             Ok(true) => return Ok(None),
             Ok(false) => None,
             Err(e) if e.is::<Unreadable>() => Some(e),
@@ -546,9 +552,9 @@ impl<P: Provider> Relayer<P> {
         let run = Some((deadline, late));
         if last.cancel
             || head.time >= late
-            || !self.broadcast(&last, cover, run, head).await?
+            || !self.broadcast(&last, Some(refund), run, head).await?
         {
-            self.cancel(id, &last, cover.1, head).await?;
+            self.cancel(id, &last, refund.l1_bound, head).await?;
         }
         unread.map_or(Ok(None), Err)
     }
@@ -563,26 +569,35 @@ impl<P: Provider> Relayer<P> {
     async fn send(
         &self,
         ticking: &mut Ticking,
-        (id, tx, net, (cover, l1), deadline, wallet): Queued,
+        queued: Queued,
         head: &Head,
         nonce: u64,
         balance: U256,
     ) -> Result<bool, Error> {
+        let Queued {
+            id,
+            tx,
+            wallet,
+            deadline,
+            refund,
+        } = queued;
         let tx: TransactionRequest = serde_json::from_str(&tx)?;
         let (limit, value) = (tx.gas.unwrap_or_default(), tx.value.unwrap_or_default());
-        let (refund, create) = (net + value, tx.to == Some(self.config.factory.into()));
+        let create = tx.to == Some(self.config.factory.into());
         // A node error here is not the request's, so it counts no strike.
         let now = gas::l1_fee_bound(&self.provider, &self.config, &tx, limit, head.at());
         let now = now.await.map_err(refused)?;
         // The cap the cover pays for at the bound read now and, as stored, at the bound
         // a rebroadcast is checked against.
-        let covered = cover.saturating_sub(now) / U256::from(limit);
+        let covered = refund.for_send.saturating_sub(now) / U256::from(limit);
         let covered = u128::try_from(covered).unwrap_or(u128::MAX);
         let cap = tx.max_fee_per_gas.unwrap_or_default().min(covered);
         let cap = cap.min(head.fee_bound(&self.config));
-        if cap < head.floor || cover < now {
+        if cap < head.floor || refund.for_send < now {
             let gas = U256::from(limit) * U256::from(head.floor);
-            let required = refund - cover + gas + now.max(l1);
+            let paid = refund.net + value;
+            let required = paid - refund.for_send + gas + now.max(refund.l1_bound);
+            let refund = paid;
             return self.fail(id, &Refusal::RefundTooLow { refund, required });
         }
         let tip = gas::tip(&self.provider, self.config.tip_percentile).await;
@@ -592,7 +607,7 @@ impl<P: Provider> Relayer<P> {
             .max_fee_per_gas(cap)
             .max_priority_fee_per_gas(tip.map_err(refused)?.min(cap));
         let attempt = self.sign(tx, false).await?;
-        let worst = affordable(&attempt.raw, (cover, now))?;
+        let worst = affordable(&attempt.raw, refund.for_send, now)?;
         if balance < worst + value {
             let required = worst + value;
             return self.fail(id, &Refusal::RelayerUnderfunded { balance, required });
@@ -603,7 +618,7 @@ impl<P: Provider> Relayer<P> {
             return self.strike(&mut ticking.send, id, refusal);
         }
         self.ledger.commit(id, &attempt, worst, head)?;
-        match self.broadcast(&attempt, (cover, l1), None, head).await {
+        match self.broadcast(&attempt, Some(refund), None, head).await {
             Err(e) => match e.downcast::<Refused>() {
                 Ok(refused) => self.strike(&mut ticking.send, id, refused.0),
                 Err(e) => Err(e),
@@ -675,7 +690,7 @@ impl<P: Provider> Relayer<P> {
     ) -> Result<(), Error> {
         let tx = TxEnvelope::decode_2718(&mut &last.raw[..])?;
         if last.cancel && head.base_fee <= tx.max_fee_per_gas() {
-            let again = self.broadcast(last, Default::default(), None, head);
+            let again = self.broadcast(last, None, None, head);
             return again.await.map(drop);
         }
         let more = |fee: u128| fee.saturating_mul(11).div_ceil(10);
@@ -700,9 +715,7 @@ impl<P: Provider> Relayer<P> {
         let attempt = self.sign(cancel, true).await?;
         let worst = most(&TxEnvelope::decode_2718(&mut &attempt.raw[..])?, l1);
         self.ledger.commit(id, &attempt, worst, head)?;
-        self.broadcast(&attempt, Default::default(), None, head)
-            .await
-            .map(drop)
+        self.broadcast(&attempt, None, None, head).await.map(drop)
     }
 
     /// The end of the inclusion window of a send signed at `at`.
@@ -740,12 +753,12 @@ impl<P: Provider> Relayer<P> {
     async fn broadcast(
         &self,
         a: &Attempt,
-        cover: Cover,
+        refund: Option<Refund>,
         run: Option<(u64, u64)>,
         head: &Head,
     ) -> Result<bool, Error> {
-        if !a.cancel {
-            affordable(&a.raw, cover)?;
+        if let Some(refund) = refund {
+            affordable(&a.raw, refund.for_send, refund.l1_bound)?;
         }
         let known = self.provider.get_transaction_by_hash(a.hash).await?;
         if known.is_some() {
@@ -826,7 +839,7 @@ async fn explained<P: Provider>(
 
 /// The send `raw` costs at most `R - value`: its gas at its cap plus the L1 bound.
 /// Returns its [`most`].
-fn affordable(raw: &[u8], (net, l1): Cover) -> Result<U256, Error> {
+fn affordable(raw: &[u8], net: U256, l1: U256) -> Result<U256, Error> {
     let worst = most(&TxEnvelope::decode_2718(&mut &raw[..])?, l1);
     if worst > net {
         return Err(format!("a send costs up to {worst}, above R - value {net}").into());
@@ -888,7 +901,7 @@ mod tests {
         let signature = alloy::primitives::Signature::test_signature();
         let raw = TxEnvelope::new_unhashed(tx.into(), signature).encoded_2718();
         let (net, l1) = (U256::from(703), U256::from(3));
-        assert_eq!(affordable(&raw, (net, l1)).unwrap(), U256::from(703));
-        assert!(affordable(&raw, (net - U256::ONE, l1)).is_err());
+        assert_eq!(affordable(&raw, net, l1).unwrap(), U256::from(703));
+        assert!(affordable(&raw, net - U256::ONE, l1).is_err());
     }
 }

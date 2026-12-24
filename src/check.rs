@@ -161,6 +161,10 @@ pub struct Request {
 /// A request that passed every check: the only thing the relayer queues.
 #[derive(Clone, Debug)]
 pub struct Checked {
+    /// The wallet that runs the batch.
+    pub(crate) wallet: Address,
+    /// The batch's deadline.
+    pub(crate) deadline: u64,
     /// The transaction to send, at the cap from R; simulated at its cap bounded by M.
     pub(crate) tx: TransactionRequest,
     /// `R - value`: the most a send may cost the relayer.
@@ -400,6 +404,8 @@ impl Request {
         simulate(provider, &at_cap(sent), None, late).await?;
         let tx = at_cap(cap);
         Ok(Checked {
+            wallet,
+            deadline,
             tx,
             net,
             l1_fee_bound,

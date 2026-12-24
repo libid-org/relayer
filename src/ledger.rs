@@ -88,12 +88,33 @@ const UNCHARGED: &str = "status IN ('included', 'cancelled') AND loss IS NULL";
 const IN_FLIGHT: &str =
     "status = 'sent' OR (status IN ('included', 'cancelled') AND nonce >= ?1)";
 
-/// What of a request's refund pays for its send, `R - value` less the debt it repays
-/// and its surcharge, and the L1 fee bound its refund covers.
-pub(crate) type Cover = (U256, U256);
+/// What a request's refund pays for.
+#[derive(Clone, Copy)]
+pub(crate) struct Refund {
+    /// `R - value`: all it pays the relayer.
+    pub(crate) net: U256,
+    /// What of `net` pays for the send: less the debt it repays and the surcharge.
+    pub(crate) for_send: U256,
+    /// The L1 fee bound the request was checked at.
+    pub(crate) l1_bound: U256,
+}
 
-/// A queued request: id, transaction, `R - value`, cover, deadline, wallet.
-pub(crate) type Queued = (B256, String, U256, Cover, u64, Address);
+/// A queued request.
+pub(crate) struct Queued {
+    pub(crate) id: B256,
+    /// Its transaction, as JSON.
+    pub(crate) tx: String,
+    pub(crate) wallet: Address,
+    pub(crate) deadline: u64,
+    pub(crate) refund: Refund,
+}
+
+/// A request in flight.
+pub(crate) struct InFlight {
+    pub(crate) id: B256,
+    pub(crate) deadline: u64,
+    pub(crate) refund: Refund,
+}
 
 /// What a landed transaction of a row cost the relayer and repaid it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -364,9 +385,7 @@ impl Ledger {
     pub(crate) fn queue(
         &self,
         id: B256,
-        wallet: Address,
         checked: &Checked,
-        deadline: u64,
         client: Option<ClientKey>,
     ) -> Result<(B256, String), Refusal> {
         let tx = serde_json::to_string(&checked.tx).map_err(ledger_failure)?;
@@ -399,8 +418,8 @@ impl Ledger {
         if let (Some(key), Some(limits)) = (&client, &self.per_ip) {
             count(&db, id, (key, IP_GAS), limits, gas, now)?;
         }
-        let row = (id, wallet, tx, deadline, client);
-        insert_queued(&db, row, checked, terms.debt).map_err(ledger_failure)?;
+        insert_queued(&db, id, tx, checked, terms.debt, client)
+            .map_err(ledger_failure)?;
         db.commit().map_err(ledger_failure)?;
         Ok((id, "queued".into()))
     }
@@ -408,33 +427,31 @@ impl Ledger {
     /// The oldest queued request.
     pub(crate) fn queued(&self) -> Result<Option<Queued>, Error> {
         let sql = format!(
-            "SELECT id, tx, deadline, wallet, {COVER} FROM identities \
+            "SELECT id, tx, deadline, wallet, {REFUND} FROM identities \
              WHERE status = 'queued' ORDER BY rowid LIMIT 1"
         );
         let row = |r: &Row| {
-            let (net, cover) = cover(r, 4)?;
-            Ok((
-                b256(r, 0)?,
-                r.get(1)?,
-                net,
-                cover,
-                r.get(2)?,
-                address(r, 3)?,
-            ))
+            Ok(Queued {
+                id: b256(r, 0)?,
+                tx: r.get(1)?,
+                deadline: r.get(2)?,
+                wallet: address(r, 3)?,
+                refund: refund(r, 4)?,
+            })
         };
         Ok(self.db().query_row(&sql, [], row).optional()?)
     }
 
-    /// The rows in flight at the mined count: id, deadline, `R - value`, cover.
-    pub(crate) fn in_flight(
-        &self,
-        mined: u64,
-    ) -> Result<Vec<(B256, u64, U256, Cover)>, Error> {
+    /// The requests in flight at the mined count.
+    pub(crate) fn in_flight(&self, mined: u64) -> Result<Vec<InFlight>, Error> {
         let sql =
-            format!("SELECT id, deadline, {COVER} FROM identities WHERE {IN_FLIGHT}");
+            format!("SELECT id, deadline, {REFUND} FROM identities WHERE {IN_FLIGHT}");
         let row = |r: &Row| {
-            let (net, cover) = cover(r, 2)?;
-            Ok((b256(r, 0)?, r.get(1)?, net, cover))
+            Ok(InFlight {
+                id: b256(r, 0)?,
+                deadline: r.get(1)?,
+                refund: refund(r, 2)?,
+            })
         };
         rows(&self.db(), &sql, [mined], row)
     }
@@ -610,10 +627,10 @@ impl Ledger {
              FROM identities WHERE id = ?1"
         );
         let row = |r: &Row| {
-            let node = (r.get(7)?, r.get(8)?);
+            let node = (b256(r, 7)?, b256(r, 8)?);
             Ok((booked(r, 0)?, u256(r, 5)?, r.get(6)?, node, r.get(9)?))
         };
-        let (old, owed, repay, node, client): (_, _, bool, Node, Option<String>) =
+        let (old, owed, repay, node, client): (_, _, bool, _, Option<String>) =
             db.query_row(&sql, [&id[..]], row)?;
         if old.is_none() && charge.is_none() {
             return Ok(());
@@ -621,7 +638,7 @@ impl Ledger {
         let effect =
             |c: Option<Charge>| c.map(|c| c.effect(owed, repay)).unwrap_or_default();
         let (old, new) = (effect(old), effect(charge));
-        let debt = book_node(db, &node, &old, &new)?;
+        let debt = book_node(db, node, &old, &new)?;
         book_ledger(db, &old, &new, debt)?;
         match (client, charge) {
             (Some(client), Some(c)) if c.unpaid => {
@@ -802,20 +819,22 @@ fn unheld(
 /// of a failed one.
 fn insert_queued(
     db: &Connection,
-    (id, wallet, tx, deadline, client): (B256, Address, String, u64, Option<String>),
+    id: B256,
+    tx: String,
     checked: &Checked,
     owed: U256,
+    client: Option<String>,
 ) -> rusqlite::Result<()> {
     let (platform, id_node) = checked.identity;
     let row = params![
         &platform[..],
         &id_node[..],
         &id[..],
-        &wallet[..],
+        &checked.wallet[..],
         tx,
         word(checked.net),
         word(checked.l1_fee_bound),
-        deadline,
+        checked.deadline,
         word(owed),
         word(checked.surcharge),
         !owed.is_zero(),
@@ -882,18 +901,15 @@ fn release(db: &Connection, id: B256) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// An identity's row key in `nodes`: platform and node, as stored.
-type Node = (Vec<u8>, Vec<u8>);
-
 /// Apply `new` less `old` to `node`'s debt and repay counts: its debt before and
 /// after.
 fn book_node(
     db: &Connection,
-    (platform, id_node): &Node,
+    (platform, id_node): Identity,
     old: &Effect,
     new: &Effect,
 ) -> rusqlite::Result<(U256, U256)> {
-    let node = params![platform, id_node];
+    let node = [&platform[..], &id_node[..]];
     db.execute(
         "INSERT OR IGNORE INTO nodes (platform, id_node, debt) \
          VALUES (?1, ?2, zeroblob(32))",
@@ -906,8 +922,8 @@ fn book_node(
         "UPDATE nodes SET debt = ?3, repays = repays + ?4, \
          failed_repays = failed_repays + ?5 WHERE platform = ?1 AND id_node = ?2",
         params![
-            platform,
-            id_node,
+            &platform[..],
+            &id_node[..],
             word(debt),
             new.repays - old.repays,
             new.failed_repays - old.failed_repays
@@ -1051,17 +1067,18 @@ fn decode_failure(name: &str, detail: Option<Vec<u8>>) -> Refusal {
     }
 }
 
-/// The columns [`cover`] reads.
-const COVER: &str = "net, l1, owed, surcharge";
+/// The columns [`refund`] reads.
+const REFUND: &str = "net, l1, owed, surcharge";
 
-/// `R - value` and the cover of the [`COVER`] columns from `i`.
-fn cover(row: &Row, i: usize) -> rusqlite::Result<(U256, Cover)> {
-    let (net, l1) = (u256(row, i)?, u256(row, i + 1)?);
+/// The refund in the [`REFUND`] columns from `i`.
+fn refund(row: &Row, i: usize) -> rusqlite::Result<Refund> {
+    let net = u256(row, i)?;
     let (owed, surcharge) = (u256(row, i + 2)?, u256(row, i + 3)?);
-    Ok((
+    Ok(Refund {
         net,
-        (net.saturating_sub(owed).saturating_sub(surcharge), l1),
-    ))
+        for_send: net.saturating_sub(owed).saturating_sub(surcharge),
+        l1_bound: u256(row, i + 1)?,
+    })
 }
 
 /// The columns [`booked`] reads: a row's charge, all NULL until it is booked.
