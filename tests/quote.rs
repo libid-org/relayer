@@ -808,30 +808,45 @@ async fn a_login_on_another_wallet_has_room_for_a_proof() {
     assert_eq!(session.identity, B256::ZERO, "its session is live");
 }
 
-/// Where onboarding is unsponsored, a sign-in has room for each login it carries, up to
-/// 3 of them.
+/// Where onboarding is unsponsored, a sign-in has room for each of its logins. A third
+/// one is refused by name, wherever onboarding is sponsored too.
 #[tokio::test]
-async fn each_login_of_a_sign_in_has_room_for_its_proof() {
+async fn each_login_of_a_sign_in_has_room_for_its_proof_up_to_two() {
     let o = Onboarding::new(true).await;
     o.land(&o.sign(&o.onboarding()).await, o.value).await;
-    let config = Config {
+    let unsponsored = Config {
         sponsor_onboarding: false,
         ..o.config()
     };
-    for (n, logins) in [(1, 1), (2, 2), (3, 3), (4, 3)] {
+    for n in 1..=3 {
         let keys: Vec<_> = (0..n).map(|_| PrivateKeySigner::random()).collect();
         let calls = keys.iter().zip(2u8..).map(|(k, i)| o.login(&key_of(k), i));
         let value = o.value * U256::from(n);
         let refund = o.repay(value + U256::from(CLAIMED / 100));
         let calls = calls.chain([refund]).collect();
         let b = Batch(calls, value, keys.iter().collect(), None);
-        o.quote_with(&config, &b).await;
-        let most = config.session_gas_limit + logins * config.login_gas;
+        let logins = n as u64;
+        let most = unsponsored.session_gas_limit + logins * unsponsored.login_gas;
         let data = o.authorize(&b, Some(&vec![CALL_GAS; n + 1])).await;
         let request = o.request_at(&data, most + 1).await;
-        let over = request.check_with(&o.relayer, &config, owing_nothing).await;
-        let named = matches!(over, Err(Refusal::GasLimitTooHigh { max }) if max == most);
-        assert!(named, "{n} logins: {over:?}");
+        let over = async |c| request.check_with(&o.relayer, c, owing_nothing).await;
+        if n < 3 {
+            o.quote_with(&unsponsored, &b).await;
+            let over = over(&unsponsored).await;
+            let named =
+                matches!(over, Err(Refusal::GasLimitTooHigh { max }) if max == most);
+            assert!(named, "{n} logins: {over:?}");
+            continue;
+        }
+        for config in [&unsponsored, &o.config()] {
+            for refused in [
+                over(config).await.err(),
+                o.try_quote(config, &b).await.err(),
+            ] {
+                let name = refused.map(|r| r.name());
+                assert_eq!(name, Some("TooManyLogins"));
+            }
+        }
     }
 }
 

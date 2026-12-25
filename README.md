@@ -171,10 +171,12 @@ also pays for a session batch: one of an
 existing factory wallet whose every signature is by a session live at the
 batch's `at`, at most 16 sessions, at most `session_gas_limit` (`/v1/config`'s
 `sessionGasLimit`), its refund calls `(relayer, R, "")`
-anywhere in it and summed. Each login it carries, up to 3, adds `login_gas`
+anywhere in it and summed. Each login it carries adds `login_gas`
 (`loginGas`) to that limit, up to `max_gas_limit`: a top-level call to a login
 function of its own wallet or another of the factory's, such as `linkIdentity` or
-`removeSessionsByLogin`. Anything else is `SignInMissing`, quoted or
+`removeSessionsByLogin`. A batch carries at most two logins, else it is
+`TooManyLogins`, so a new device cannot sign in to a wallet at a threshold of 3
+through the relayer. Anything else is `SignInMissing`, quoted or
 relayed. A below-quorum draft's dummy signature stops its run before the
 session rules' check, so a quote adds that check's gas for a draft that carries
 call proofs: `WalletGas::rules` from libid-contracts' wallet gas snapshot, a native
@@ -281,7 +283,7 @@ A refusal is `{"error": {"name", "message", "args"?, "contract"?}}`:
 
 | Status | Names |
 | ------ | ----- |
-| `400`  | `BadRequest`, `NoncanonicalData`, `RefundMissing`, `SignInMissing`, `OnboardingUnsponsored`, `RefundTooLow`, `GasLimitTooLow`, `GasLimitTooHigh`, `TooLarge`, `ValueTooHigh`, `UnknownWallet`, `UnsupportedRelease`, `Expired`, `DeadlineTooFar`, a reverting batch's decoded error (`Reverted` when unknown) |
+| `400`  | `BadRequest`, `NoncanonicalData`, `RefundMissing`, `SignInMissing`, `OnboardingUnsponsored`, `RefundTooLow`, `GasLimitTooLow`, `GasLimitTooHigh`, `TooManyLogins`, `TooLarge`, `ValueTooHigh`, `UnknownWallet`, `UnsupportedRelease`, `Expired`, `DeadlineTooFar`, a reverting batch's decoded error (`Reverted` when unknown) |
 | `402`  | `DebtOwed`: repay `args.debt` first, with a batch of refund calls only or a sign-in |
 | `403`  | `RepayFailed`: a repay of the identity failed; it is not sponsored |
 | `404`  | `UnknownRequest` |

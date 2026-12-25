@@ -39,10 +39,7 @@ use libid_contracts::{
         ExecuteAuthorization,
         ExecuteMessage,
         Execution,
-        IWebWallet::{
-            self,
-            IWebWalletCalls,
-        },
+        IWebWallet,
         WalletFactory,
         AUTHORIZED_MODE,
     },
@@ -224,6 +221,11 @@ pub enum Refusal {
         /// The highest gas limit relayed.
         max: u64,
     },
+    /// The batch carries more logins than the relayer makes room for.
+    TooManyLogins {
+        /// The most logins of a batch.
+        max: u64,
+    },
     /// The signed transaction would be over the bytes a node's pool accepts.
     TooLarge {
         /// The most bytes of a signed transaction.
@@ -303,6 +305,7 @@ impl Refusal {
             Self::RefundTooLow { .. } => "RefundTooLow",
             Self::GasLimitTooLow { .. } => "GasLimitTooLow",
             Self::GasLimitTooHigh { .. } => "GasLimitTooHigh",
+            Self::TooManyLogins { .. } => "TooManyLogins",
             Self::TooLarge { .. } => "TooLarge",
             Self::ValueTooHigh { .. } => "ValueTooHigh",
             Self::UnknownWallet => "UnknownWallet",
@@ -510,43 +513,38 @@ async fn live<P: Provider>(
     Ok(true)
 }
 
-/// The most logins that raise a batch's gas limit.
-const LOGINS: usize = 3;
+/// The most logins of a batch: a wallet's threshold of 2 takes two.
+const LOGINS: usize = 2;
 
-/// How many logins the batch carries, up to [`LOGINS`]: its top-level calls of a login
-/// function, on its own wallet or another of the factory's. Each takes a fresh proof,
-/// which the wallet registry spends.
+/// The wallet functions that take a login.
+const LOGIN_CALLS: [[u8; 4]; 3] = [
+    IWebWallet::addSessionByLoginCall::SELECTOR,
+    IWebWallet::linkIdentityCall::SELECTOR,
+    IWebWallet::removeSessionsByLoginCall::SELECTOR,
+];
+
+/// How many logins the batch carries: its top-level calls of a login function, on its
+/// own wallet or another of the factory's. Each takes a fresh proof, which the wallet
+/// registry spends. `TooManyLogins` above [`LOGINS`].
 async fn logins<P: Provider>(
     provider: &P,
     config: &Config,
     wallet: Address,
     executions: &[Execution],
 ) -> Result<u64, Refusal> {
+    let takes = |e: &&Execution| LOGIN_CALLS.iter().any(|s| e.callData.starts_with(s));
     let mut logins = 0;
-    for e in executions.iter().filter(|e| takes_login(e)).take(LOGINS) {
+    for e in executions.iter().filter(takes).take(LOGINS + 1) {
         let counts = calls_own(e, wallet) || {
             let target = check_target(provider, config.factory, e.target);
             matches!(target.await.map_err(node)?, Some(Target::FactoryWallet(_)))
         };
         logins += u64::from(counts);
     }
-    Ok(logins)
-}
-
-/// Whether `e` calls a wallet function that takes a login: a platform, a verifier's
-/// version and a payload first.
-fn takes_login(e: &Execution) -> bool {
-    let calls = IWebWalletCalls::SELECTORS
-        .iter()
-        .zip(IWebWalletCalls::SIGNATURES);
-    let mut called = calls.filter(|(selector, _)| e.callData.starts_with(*selector));
-    called.any(|(_, signature)| is_login(signature))
-}
-
-/// Whether the function of this `signature` takes a login.
-fn is_login(signature: &str) -> bool {
-    let types = signature.split(['(', ',', ')']).skip(1);
-    types.take(3).eq(["bytes32", "uint16", "bytes"])
+    let max = LOGINS as u64;
+    (logins <= max)
+        .then_some(logins)
+        .ok_or(Refusal::TooManyLogins { max })
 }
 
 /// Whether `e`, a top-level call of `wallet`'s batch, calls `wallet` itself.
@@ -924,6 +922,7 @@ pub(crate) fn ledger_failure(e: impl Display) -> Refusal {
 #[cfg(test)]
 mod tests {
     use alloy::rpc::json_rpc::ErrorPayload;
+    use libid_contracts::bindings::wallet::IWebWallet::IWebWalletCalls;
 
     use super::*;
 
@@ -938,21 +937,22 @@ mod tests {
         assert!(matches!(refused, Refusal::Reverted { .. }), "{refused:?}");
     }
 
+    /// A login function takes a platform, a verifier's version and a payload first.
     #[test]
-    fn the_wallets_login_functions_are_told_by_their_arguments() {
-        let takes = |selector: &[u8; 4]| {
-            takes_login(&Execution {
-                callData: selector.to_vec().into(),
-                ..Default::default()
-            })
+    fn every_login_function_of_the_wallet_is_counted() {
+        let types = |s: &str| {
+            let types = s.split(['(', ',', ')']).skip(1).take(3);
+            types.eq(["bytes32", "uint16", "bytes"])
         };
-        let logins = IWebWalletCalls::SELECTORS.iter().filter(|s| takes(s));
-        let names = logins.filter_map(|s| IWebWalletCalls::name_by_selector(*s));
-        let mut names: Vec<_> = names.collect();
-        names.sort_unstable();
-        let known = ["addSessionByLogin", "linkIdentity", "removeSessionsByLogin"];
-        assert_eq!(names, known, "the contracts' login functions changed");
-        assert!(is_login("link(bytes32,uint16,bytes)"));
-        assert!(!is_login("link(bytes32,uint16,bytes32,bytes)"));
+        let calls = IWebWalletCalls::SELECTORS
+            .iter()
+            .zip(IWebWalletCalls::SIGNATURES);
+        let logins = calls
+            .filter(|(_, s)| types(s))
+            .map(|(selector, _)| *selector);
+        let (mut logins, mut known): (Vec<_>, _) = (logins.collect(), LOGIN_CALLS);
+        logins.sort_unstable();
+        known.sort_unstable();
+        assert_eq!(logins, known, "the contracts' login functions changed");
     }
 }

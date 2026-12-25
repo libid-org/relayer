@@ -89,7 +89,7 @@ per_node_gas = "2M/1h,15M/24h"
 # calls only. Each at most per_node_gas's smallest window.
 session_gas_limit = 1000000
 repay_gas_limit = 300000
-# Optional, 1800000 by default: what each login of a batch, up to 3, adds to
+# Optional, 1800000 by default: what each login of a batch, at most 2, adds to
 # session_gas_limit, at most max_gas_limit. A sign-in is limited so too while onboarding
 # is unsponsored.
 login_gas = 1800000

@@ -470,6 +470,7 @@ fn described(refusal: &Refusal) -> (C, Value) {
         RefundTooLow { .. } => (C::BAD_REQUEST, "sign a refund of at least `required`"),
         GasLimitTooLow { .. } => (C::BAD_REQUEST, "quote again for `required` gas"),
         GasLimitTooHigh { .. } => (C::BAD_REQUEST, "the batch needs over `max` gas"),
+        TooManyLogins { .. } => (C::BAD_REQUEST, "the batch carries over `max` logins"),
         TooLarge { .. } => (C::BAD_REQUEST, "the transaction is over `max` bytes"),
         ValueTooHigh { .. } => (C::BAD_REQUEST, "the batch's value is over `max` wei"),
         UnknownWallet => (C::BAD_REQUEST, "the contracts do not vouch for the wallet"),
@@ -513,9 +514,10 @@ fn described(refusal: &Refusal) -> (C, Value) {
             json!({"balance": wei(balance), "required": wei(required)})
         }
         GasLimitTooLow { required } => json!({ "required": required }),
-        GasLimitTooHigh { max } | TooLarge { max } | DeadlineTooFar { max } => {
-            json!({ "max": max })
-        }
+        GasLimitTooHigh { max }
+        | TooManyLogins { max }
+        | TooLarge { max }
+        | DeadlineTooFar { max } => json!({ "max": max }),
         ValueTooHigh { max } => json!({ "max": wei(max) }),
         DebtOwed { debt } => json!({ "debt": wei(debt) }),
         UnsupportedRelease { version } => json!({ "version": version }),
