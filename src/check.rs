@@ -187,6 +187,8 @@ pub struct Checked {
     pub(crate) owed: U256,
     /// The surcharge the refund pays.
     pub(crate) surcharge: U256,
+    /// What the refund keeps for the [`second_step`], 0 without one.
+    pub(crate) reserved: U256,
 }
 
 /// Why a request is not sent.
@@ -341,14 +343,16 @@ impl Request {
         let identity = genesis(provider, wallet, create);
         let parts = (&message, &authorization, &executions[..]);
         let kind = kind(provider, config, wallet, parts);
+        let second = second_step(provider, config, wallet, &executions);
         // The target refuses before the kind.
         let target = async {
-            let (call, identity, kind) = tokio::join!(call, identity, kind);
+            let (call, identity, kind, second) =
+                tokio::join!(call, identity, kind, second);
             let call = call?;
-            Ok((call, kind?, identity?))
+            Ok((call, kind?, identity?, second?))
         };
         // Only the target and the kind refuse for the request; the rest fail as the node.
-        let (header, (call, kind, identity), tip, l1_fee_bound) = tokio::try_join!(
+        let (header, (call, kind, identity, second), tip, l1_fee_bound) = tokio::try_join!(
             gas::latest(provider),
             target,
             gas::tip(provider, config.tip_percentile),
@@ -372,7 +376,9 @@ impl Request {
         let terms = terms(identity).map_err(Refusal::Node)?;
         terms.admit(kind)?;
         let head = gas::Head::of(config, &header)?;
-        let cost = gas::cost(self.gas_limit, head.floor, l1_fee_bound);
+        let (root_gas, root_l1) = second;
+        let (gas, l1) = (self.gas_limit + root_gas, l1_fee_bound + root_l1);
+        let cost = gas::cost(gas, head.floor, l1);
         let (owed, surcharge) = (terms.debt, terms.surcharge(cost, config));
         let due = cost.saturating_add(owed).saturating_add(surcharge);
         let Some(net) = refund.checked_sub(value).filter(|net| *net >= due) else {
@@ -396,9 +402,10 @@ impl Request {
             priced_for,
             fillable,
         )?;
-        // The fee cap the rest of the refund pays for at the limit sent: at least the
+        // The fee cap the rest of the refund pays for at the limits sent: at least the
         // floor.
-        let cap = (net - owed - surcharge - l1_fee_bound) / U256::from(limit);
+        let cap = (net - owed - surcharge - l1) / U256::from(limit + root_gas);
+        let reserved = cap * U256::from(root_gas) + root_l1;
         let cap = u128::try_from(cap).unwrap_or(u128::MAX);
         let at_cap = |cap: u128| {
             call.clone()
@@ -421,6 +428,7 @@ impl Request {
             kind,
             owed,
             surcharge,
+            reserved,
         })
     }
 }
@@ -516,8 +524,7 @@ async fn logins<P: Provider>(
 ) -> Result<u64, Refusal> {
     let mut logins = 0;
     for e in executions.iter().filter(|e| takes_login(e)).take(LOGINS) {
-        let own = e.target == wallet || e.target == Address::ZERO;
-        let counts = own || {
+        let counts = calls_own(e, wallet) || {
             let target = check_target(provider, config.factory, e.target);
             matches!(target.await.map_err(node)?, Some(Target::FactoryWallet(_)))
         };
@@ -542,6 +549,50 @@ fn is_login(signature: &str) -> bool {
     types.take(3).eq(["bytes32", "uint16", "bytes"])
 }
 
+/// Whether `e`, a top-level call of `wallet`'s batch, calls `wallet` itself.
+fn calls_own(e: &Execution, wallet: Address) -> bool {
+    e.target == wallet || e.target == Address::ZERO
+}
+
+/// The gas limit of a second step. A root operation takes up to 118k on anvil, the last
+/// admin session's revoke; one that needs more does not run at this limit, so it is not
+/// sent.
+pub(crate) const ROOT_GAS: u64 = 150_000;
+
+/// The second step of a batch: `wallet`'s `executeRoot(id)`.
+pub(crate) fn execute_root(wallet: Address, id: B256) -> TransactionRequest {
+    let execute = IWebWallet::executeRootCall::new((id,)).abi_encode();
+    let tx = TransactionRequest::default().to(wallet);
+    tx.input(execute.into()).gas_limit(ROOT_GAS)
+}
+
+/// The gas limit and L1 fee bound of the second step that the batch's refund pays for: of
+/// the one root operation that it queues in its own wallet, when the wallet's root delay
+/// is at most `max_root_delay`. Zeros without one.
+pub(crate) async fn second_step<P: Provider>(
+    provider: &P,
+    config: &Config,
+    wallet: Address,
+    executions: &[Execution],
+) -> Result<(u64, U256), Refusal> {
+    let queue = IWebWallet::queueRootCall::SELECTOR;
+    let queues = |e: &&Execution| calls_own(e, wallet) && e.callData.starts_with(&queue);
+    if executions.iter().filter(queues).count() != 1 {
+        return Ok((0, U256::ZERO));
+    }
+    // A wallet with no code gets no delay from its creation.
+    let code = provider.get_code_at(wallet).await.map_err(node)?;
+    if !code.is_empty() {
+        let delay = IWebWallet::new(wallet, provider).rootDelay().call().await;
+        if u64::from(delay.map_err(node)?) > config.max_root_delay.as_secs() {
+            return Ok((0, U256::ZERO));
+        }
+    }
+    let (tx, at) = (execute_root(wallet, B256::ZERO), BlockId::latest());
+    let l1 = gas::l1_fee_bound(provider, config, &tx, ROOT_GAS, at).await?;
+    Ok((ROOT_GAS, l1))
+}
+
 /// `SignInMissing` unless the batch signs its wallet in: a top-level call of the wallet,
 /// itself or `address(0)`, to `addSessionByLogin`, or to `linkIdentity` while the
 /// wallet is `new`, with no code, or never had a session. A login runs only on a fresh
@@ -554,7 +605,7 @@ async fn signed_in<P: Provider>(
 ) -> Result<(), Refusal> {
     let own = executions
         .iter()
-        .filter(|e| e.target == wallet || e.target == Address::ZERO)
+        .filter(|e| calls_own(e, wallet))
         .filter_map(|e| e.callData.get(..4));
     let selectors: Vec<&[u8]> = own.collect();
     let calls = |selector: [u8; 4]| selectors.contains(&&selector[..]);

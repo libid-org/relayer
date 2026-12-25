@@ -52,12 +52,14 @@ use alloy::{
     rpc::types::TransactionRequest,
     sol_types::SolValue,
 };
+use libid_contracts::bindings::wallet::IWebWallet;
 use libid_limits::ClientKey;
 use tokio::time::Instant;
 
 use crate::{
     check::{
         decode,
+        execute_root,
         node,
         outer,
         refusal,
@@ -65,6 +67,7 @@ use crate::{
         vouched,
         Refusal,
         Request,
+        ROOT_GAS,
     },
     config::Config,
     gas::{
@@ -79,6 +82,7 @@ use crate::{
         Ledger,
         Queued,
         Refund,
+        Second,
         Sent,
         State,
     },
@@ -96,6 +100,7 @@ use crate::{
 pub use crate::{
     ledger::{
         Report,
+        Root,
         Status,
     },
     Error,
@@ -417,7 +422,7 @@ impl<P: Provider> Relayer<P> {
     /// Fail the tick while the OP-stack operator fee is on, as no refund bounds it. It is
     /// read only when there is a request to send, or to see that it went off.
     async fn check_operator_fee(&self, head: &Head) -> Result<(), Error> {
-        if self.ledger.queued()?.is_none() && !self.operator_fee.load(Relaxed) {
+        if self.ledger.queued(head.time)?.is_none() && !self.operator_fee.load(Relaxed) {
             return Ok(());
         }
         let fee = gas::operator_fee(&self.provider, &self.config, head.at()).await;
@@ -444,7 +449,7 @@ impl<P: Provider> Relayer<P> {
         balance: U256,
         started: Instant,
     ) -> Result<(), Error> {
-        while let Some(queued) = self.ledger.queued()? {
+        while let Some(queued) = self.ledger.queued(head.time)? {
             let id = queued.id;
             let failed = self.send(ticking, queued, &head, nonce, balance).await?;
             ticking.send.clear(id); // out of the queue
@@ -527,14 +532,57 @@ impl<P: Provider> Relayer<P> {
             let first = unread.remove(&id).unwrap_or(head.number);
             let wait = head.number < first + self.config.receipt_lag_blocks;
             let charge = self.charge(cancel, &sent, &receipt, net, wait).await?;
-            if charge.is_none() {
-                unread.insert(id, first);
+            match charge {
+                None => {
+                    unread.insert(id, first);
+                }
+                Some(c) if !sent.reserved.is_zero() && !c.refunded.is_zero() => {
+                    self.queue_second(id, &sent, &receipt, head).await?;
+                }
+                Some(_) => {}
             }
             self.ledger.land(id, cancel, &receipt, charge)?;
             return Ok(true);
         }
         unread.remove(&id);
         Ok(false)
+    }
+
+    /// Queue the second step of `id`: `executeRoot` of the operation its batch queued, as
+    /// `receipt` logs it. None when the wallet's delay grew over `max_root_delay` since
+    /// the request was checked. It is queued before the batch is recorded as landed, so a
+    /// crash between the two queues it again.
+    async fn queue_second(
+        &self,
+        id: B256,
+        sent: &Sent,
+        receipt: &AnyTransactionReceipt,
+        head: &Head,
+    ) -> Result<(), Error> {
+        let logs = receipt.logs().iter().filter(|l| l.address() == sent.wallet);
+        let mut queued =
+            logs.filter_map(|l| l.log_decode::<IWebWallet::RootQueued>().ok());
+        let Some(queued) = queued.next() else {
+            return Ok(());
+        };
+        let c = &self.config;
+        let ready_at = queued.inner.readyAt.to::<u64>();
+        if ready_at > head.time + c.max_root_delay.as_secs().max(1) {
+            return Ok(());
+        }
+        let tx = execute_root(sent.wallet, queued.inner.id).with_chain_id(c.chain_id);
+        let l1 = gas::l1_fee_bound(&self.provider, c, &tx, ROOT_GAS, head.at());
+        let l1_bound = l1.await.map_err(refused)?;
+        // The fee cap that what the refund keeps for it pays for.
+        let cap = sent.reserved.saturating_sub(l1_bound) / U256::from(ROOT_GAS);
+        let last = ready_at.max(head.time) + c.queue_wait.as_secs();
+        let step = Second {
+            tx: tx.max_fee_per_gas(cap.saturating_to()),
+            l1_bound,
+            ready_at,
+            deadline: self.late(last),
+        };
+        self.ledger.queue_second(id, &step)
     }
 
     /// The receipt of `hash` and its block's hash, once it is in a block. It is read as
@@ -563,6 +611,10 @@ impl<P: Provider> Relayer<P> {
     /// Without a refund the identity owes what a send cost, and the relayer bears what a
     /// cancel cost.
     ///
+    /// A second step brings no refund: the relayer bears it, from what the batch's refund
+    /// kept for it. After a reorg it may land in the batch's own block, so the batch's
+    /// balance may be that much lower.
+    ///
     /// When the balances do not read, `None` while `wait`; after that the relayer bears
     /// the cost.
     async fn charge(
@@ -575,6 +627,9 @@ impl<P: Provider> Relayer<P> {
     ) -> Result<Option<Charge>, Error> {
         let gas = U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price);
         let cost = gas + l1_fee(receipt).map_err(unreadable)?;
+        if sent.is_second {
+            return Ok(Some(Charge::borne(cost)));
+        }
         let value = TxEnvelope::decode_2718(&mut &sent.send[..])
             .map_err(unreadable)?
             .value();
@@ -585,7 +640,7 @@ impl<P: Provider> Relayer<P> {
         // All of R when the value was another sender's, whose copy of the batch landed.
         let received = net + value - fronted;
         Ok(match self.balances(sent.pinned, receipt).await {
-            Ok((pinned, at)) if at + cost >= pinned + received => {
+            Ok((pinned, at)) if at + cost + sent.reserved >= pinned + received => {
                 Some(Charge::owed(cost, received, false))
             }
             Ok(_) if cancel => Some(Charge::borne(cost)),

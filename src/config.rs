@@ -54,6 +54,9 @@ pub const SESSION_GAS_LIMIT: u64 = 1_000_000;
 /// proof, the dearest, adds 1.79M to a quote on anvil.
 pub const LOGIN_GAS: u64 = 1_800_000;
 
+/// The longest root delay whose operation the relayer executes itself.
+pub const MAX_ROOT_DELAY: Duration = Duration::from_secs(10);
+
 /// The highest gas limit of a repay batch, refund calls only: a below-quorum refund is
 /// relayed at 163k on anvil, a passkey's 16k more.
 pub const REPAY_GAS_LIMIT: u64 = 300_000;
@@ -213,6 +216,9 @@ pub struct Config {
     pub sponsor_onboarding: bool,
     /// What each login of a batch adds to its highest gas limit, up to `max_gas_limit`.
     pub login_gas: u64,
+    /// The longest root delay of a wallet whose queued operation the relayer executes,
+    /// as a second step that the batch's refund pays for.
+    pub max_root_delay: Duration,
     /// The most a tick may take: past it, the tick is dropped where it stands.
     pub tick_timeout: Duration,
 }
@@ -254,6 +260,7 @@ impl Config {
             repay_gas_limit: REPAY_GAS_LIMIT,
             sponsor_onboarding: true,
             login_gas: LOGIN_GAS,
+            max_root_delay: MAX_ROOT_DELAY,
             tick_timeout: TICK_TIMEOUT,
         };
         let window = config.blocks(config.inclusion_window);
@@ -331,6 +338,7 @@ impl Config {
             ("quote_validity", self.quote_validity),
             ("queue_wait", self.queue_wait),
             ("loss_hold", self.loss_hold),
+            ("max_root_delay", self.max_root_delay),
         ];
         for (name, d) in seconds {
             if d.subsec_nanos() != 0 {

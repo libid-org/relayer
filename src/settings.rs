@@ -28,6 +28,7 @@ use crate::{
         FEE_PERCENT,
         LOGIN_GAS,
         LOSS_HOLD,
+        MAX_ROOT_DELAY,
         PER_IP_GAS,
         PER_NODE_GAS,
         QUEUE_WAIT,
@@ -152,6 +153,10 @@ fn login_gas() -> u64 {
     LOGIN_GAS
 }
 
+fn max_root_delay() -> Duration {
+    MAX_ROOT_DELAY
+}
+
 fn per_node_gas() -> WindowLimits {
     PER_NODE_GAS.parse().expect("a window spec")
 }
@@ -198,6 +203,8 @@ struct Limit {
     sponsor_onboarding: Option<bool>,
     #[serde(default = "login_gas")]
     login_gas: u64,
+    #[serde(default = "max_root_delay", with = "humantime_serde")]
+    max_root_delay: Duration,
     max_gas_limit: u64,
     #[serde(default)]
     max_value: Option<U256>,
@@ -331,6 +338,7 @@ impl Settings {
             repay_gas_limit: limits.repay_gas_limit,
             sponsor_onboarding: limits.sponsor_onboarding.unwrap_or(chain.chain_id != 1),
             login_gas: limits.login_gas,
+            max_root_delay: limits.max_root_delay,
             tick_timeout: state.tick_timeout,
         };
         config.validate()?;

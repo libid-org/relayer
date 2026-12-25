@@ -291,6 +291,63 @@ async fn an_onboarding_relayed_over_http_lands_and_is_counted() {
     assert_eq!(main_port.status(), 404, "/metrics on the API's port");
 }
 
+/// Over HTTP a batch that queues a root operation is quoted with its second step's gas,
+/// and its status has that step beside its own; both are null or 0 for another batch.
+#[tokio::test]
+async fn a_second_step_is_quoted_and_reported_over_http() {
+    let (o, path) = (Onboarding::new(true).await, db("http-root"));
+    o.land(&o.sign(&o.onboarding()).await, o.value).await;
+    o.owner.evm_mine(None).await.unwrap();
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let s = Server::start(&o, o.config(), &path, Duration::from_secs(3600)).await;
+    let (_, config) = s.call("/v1/config", None).await;
+    assert_eq!(config["maxRootDelaySeconds"], 10);
+    let delay = IWebWallet::setRootDelayCall::new((5,)).abi_encode();
+    let queue = IWebWallet::queueRootCall::new((delay.into(),)).abi_encode();
+    let queue = call(o.wallet, U256::ZERO, queue);
+    let refund = o.repay(U256::from(CLAIMED / 100));
+    let relayed = async |calls: Vec<Execution>, root_gas: u64| {
+        let b = Batch(calls, U256::ZERO, vec![&o.k], None);
+        let draft = o.request_at(&o.authorize(&b, None).await, 0).await;
+        let (code, q) = s.call("/v1/quote", Some(wire(&draft))).await;
+        assert_eq!((code, &q["rootGasLimit"]), (200, &json!(root_gas)), "{q}");
+        let gas_limit = q["gasLimit"].as_u64().unwrap();
+        let price = U256::from(gas_limit + root_gas) * wei(&q, "maxFeePerGas");
+        assert_eq!(wei(&q, "minRefund"), price + wei(&q, "l1FeeBound"));
+        let floors: Vec<u64> = serde_json::from_value(q["callGas"].clone()).unwrap();
+        let data = o.authorize(&b, Some(&floors)).await;
+        let (code, accepted) = s.relay(&o.request_at(&data, gas_limit).await).await;
+        assert_eq!(code, 202, "{accepted}");
+        accepted["id"].clone()
+    };
+    let id = relayed(vec![queue, refund.clone()], 150_000).await;
+    let status = async || {
+        let id = id.as_str().unwrap();
+        s.call(&format!("/v1/relay/{id}"), None).await.1
+    };
+    assert_eq!(status().await["root"], json!({"status": "waiting"}));
+    s.settle(&o, &id, "included").await;
+    for _ in 0..3 {
+        s.service.tick().await;
+        o.owner.evm_mine(None).await.unwrap();
+    }
+    let done = status().await;
+    let root = &done["root"];
+    let block = done["blockNumber"].as_u64().unwrap();
+    assert!(root["blockNumber"].as_u64().unwrap() > block, "{done}");
+    assert_eq!(
+        (&root["status"], &root["reverted"]),
+        (&json!("included"), &json!(false))
+    );
+    assert_eq!(root["txHashes"].as_array().unwrap().len(), 1, "{done}");
+    assert_ne!(root["txHashes"], done["txHashes"], "{done}");
+
+    s.past_lag(&o).await;
+    let id = relayed(vec![refund.clone(), refund], 0).await;
+    let done = s.settle(&o, &id, "included").await;
+    assert_eq!(done.get("root"), Some(&Value::Null), "{done}");
+}
+
 /// Refusals carry their names: the relayer's own with their fields, and a revert
 /// decoded on the wallet route; an identity with a batch queued is busy; a low balance
 /// is a heartbeat and pauses relays.

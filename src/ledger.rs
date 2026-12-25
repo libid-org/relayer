@@ -1,6 +1,7 @@
 //! The relayer's database. One row per genesis identity holds its last request: the
-//! transaction to send, what was signed for it, and what that cost. Beside the rows are
-//! the key's next nonce, what each identity owes, and how much gas was sponsored.
+//! transaction to send, what was signed for it, and what that cost. A second row holds
+//! the request's second step, when it has one. Beside the rows are the key's next nonce,
+//! what each identity owes, and how much gas was sponsored.
 //!
 //! A receipt can move to another block or vanish in a reorg. So a row's [`Charge`] is
 //! never added to: booking one takes back the one before it.
@@ -37,11 +38,13 @@ use alloy::{
         ReceiptResponse,
     },
     primitives::{
+        keccak256,
         Address,
         Bytes,
         B256,
         U256,
     },
+    rpc::types::TransactionRequest,
 };
 use libid_limits::{
     ClientKey,
@@ -81,7 +84,7 @@ const NODE_GAS: &str = "node-gas";
 const IP_GAS: &str = "ip-gas";
 
 /// The schema version a database must have, in `PRAGMA user_version`.
-const VERSION: i32 = 12;
+const VERSION: i32 = 13;
 
 /// The tables, created in a new database.
 const SCHEMA: &str = include_str!("schema.sql");
@@ -100,7 +103,8 @@ const IN_FLIGHT: &str =
 pub(crate) struct Refund {
     /// `R - value`.
     pub(crate) net: U256,
-    /// What is left of `net` for the send, after the debt it repays and the surcharge.
+    /// What is left of `net` for the send, after the debt it repays, the surcharge and
+    /// what it keeps for the second step.
     pub(crate) for_send: U256,
     /// The L1 fee bound the request was checked with.
     pub(crate) l1_bound: U256,
@@ -253,6 +257,19 @@ pub struct Report {
     pub status: Status,
     /// Its send, then its cancels.
     pub tx_hashes: Vec<B256>,
+    /// Its second step, when its refund pays for one.
+    pub root: Option<Root>,
+}
+
+/// Where a request's second step stands: `executeRoot` of the operation its batch queued.
+#[derive(Debug)]
+pub enum Root {
+    /// The batch has not landed, or is not charged yet.
+    Waiting,
+    /// The batch landed or failed without a second step to send.
+    Skipped,
+    /// Queued, or further.
+    Step(Box<Report>),
 }
 
 /// A signed transaction. It is committed at its nonce before it is broadcast.
@@ -276,8 +293,27 @@ impl Attempt {
     }
 }
 
+/// A second step to queue.
+pub(crate) struct Second {
+    pub(crate) tx: TransactionRequest,
+    pub(crate) l1_bound: U256,
+    /// The time its operation is ready at.
+    pub(crate) ready_at: u64,
+    pub(crate) deadline: u64,
+}
+
+/// The id of the second step of the request `id`.
+fn second(id: B256) -> B256 {
+    keccak256(id)
+}
+
 /// What was signed for a row.
 pub(crate) struct Sent {
+    pub(crate) wallet: Address,
+    /// What its refund keeps for a second step, 0 without one.
+    pub(crate) reserved: U256,
+    /// It is a second step, which its batch's refund paid for.
+    pub(crate) is_second: bool,
     pub(crate) nonce: u64,
     /// The send's hash, then each cancel's.
     pub(crate) hashes: Vec<B256>,
@@ -445,11 +481,35 @@ impl Ledger {
         Ok(State::Queued)
     }
 
-    /// The oldest queued request.
-    pub(crate) fn queued(&self) -> Result<Option<Queued>, Error> {
+    /// Queue the second step of `id`, on what `id`'s refund keeps for it. One still
+    /// queued is replaced, as its batch may land again at another time; one that was sent
+    /// or failed stays.
+    pub(crate) fn queue_second(&self, id: B256, step: &Second) -> Result<(), Error> {
+        self.db().execute(
+            "INSERT OR REPLACE INTO identities (platform, id_node, step, id, wallet, tx, \
+             net, l1, owed, surcharge, reserved, repay, deadline, not_before, status) \
+             SELECT platform, id_node, 1, ?2, wallet, ?3, reserved, ?4, zeroblob(32), \
+             zeroblob(32), zeroblob(32), 0, ?5, ?6, 'queued' FROM identities \
+             WHERE id = ?1 AND NOT EXISTS \
+             (SELECT 1 FROM identities WHERE id = ?2 AND status != 'queued')",
+            params![
+                &id[..],
+                &second(id)[..],
+                serde_json::to_string(&step.tx)?,
+                word(step.l1_bound),
+                step.deadline,
+                step.ready_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The next request to send at `now`: a second step that is ready, else the oldest.
+    pub(crate) fn queued(&self, now: u64) -> Result<Option<Queued>, Error> {
         let sql = format!(
             "SELECT id, tx, deadline, wallet, {REFUND} FROM identities \
-             WHERE status = 'queued' ORDER BY rowid LIMIT 1"
+             WHERE status = 'queued' AND not_before <= ?1 \
+             ORDER BY step DESC, rowid LIMIT 1"
         );
         let row = |r: &Row| {
             Ok(Queued {
@@ -460,7 +520,7 @@ impl Ledger {
                 refund: refund(r, 4)?,
             })
         };
-        Ok(self.db().query_row(&sql, [], row).optional()?)
+        Ok(self.db().query_row(&sql, [now], row).optional()?)
     }
 
     /// The requests in flight when `mined` transactions of the key are mined.
@@ -485,9 +545,8 @@ impl Ledger {
 
     /// What was signed for `id`, once it was sent.
     pub(crate) fn sent(&self, id: B256) -> Result<Option<Sent>, Error> {
-        let sql =
-            "SELECT nonce, hashes, send, cancel, signed_at, pinned FROM identities \
-                   WHERE id = ?1 AND send IS NOT NULL";
+        let sql = "SELECT nonce, hashes, send, cancel, signed_at, pinned, wallet, \
+                   reserved, step FROM identities WHERE id = ?1 AND send IS NOT NULL";
         let row = |r: &Row| {
             Ok(Sent {
                 nonce: r.get(0)?,
@@ -496,6 +555,9 @@ impl Ledger {
                 cancel: r.get::<_, Option<Vec<u8>>>(3)?.map(Into::into),
                 signed_at: r.get(4)?,
                 pinned: b256(r, 5)?,
+                wallet: address(r, 6)?,
+                reserved: u256(r, 7)?,
+                is_second: r.get(8)?,
             })
         };
         Ok(self.db().query_row(sql, [&id[..]], row).optional()?)
@@ -697,14 +759,18 @@ impl Ledger {
         Ok(store_charge(db, id, charge)?)
     }
 
-    /// Drop what is done: charged rows `lag` blocks after their receipt, failed ones
-    /// after [`FAILED_KEPT`], and the windows and holds that ended.
+    /// Drop what is done: charged rows `lag` blocks after their receipt, but not before
+    /// their second step's, failed ones after [`FAILED_KEPT`], and the windows and holds
+    /// that ended.
     pub(crate) fn prune(&self, head: &Head, lag: u64) -> Result<(), Error> {
         let mut db = self.db();
         let tx = db.transaction()?;
         tx.execute(
             "DELETE FROM identities WHERE \
-             (loss IS NOT NULL AND block + ?1 <= ?2) \
+             (loss IS NOT NULL AND block + ?1 <= ?2 AND NOT EXISTS \
+             (SELECT 1 FROM identities s WHERE s.platform = identities.platform \
+             AND s.id_node = identities.id_node AND s.step > identities.step \
+             AND s.status != 'failed' AND (s.loss IS NULL OR s.block + ?1 > ?2))) \
              OR (status = 'failed' AND at <= unixepoch() - ?3)",
             params![lag, head.number, FAILED_KEPT.as_secs()],
         )?;
@@ -720,9 +786,21 @@ impl Ledger {
         Ok(tx.commit()?)
     }
 
-    /// The status of `id` and its transactions, if it is stored.
+    /// The status of `id`, its transactions and its second step, if it is stored.
     pub(crate) fn report(&self, id: B256) -> Result<Option<Report>, Error> {
-        let sql = "SELECT status, block, reverted, failure, detail, hashes \
+        let Some(mut report) = self.report_row(id)? else {
+            return Ok(None);
+        };
+        if let Some(step) = self.report_row(second(id))? {
+            report.root = Some(Root::Step(Box::new(step)));
+        }
+        Ok(Some(report))
+    }
+
+    /// The report of `id`'s own row.
+    fn report_row(&self, id: B256) -> Result<Option<Report>, Error> {
+        let sql = "SELECT status, block, reverted, failure, detail, hashes, \
+                   reserved > zeroblob(32), loss IS NULL AND status != 'failed' \
                    FROM identities WHERE id = ?1";
         let row = |r: &Row| {
             let status = match state(r, 0)? {
@@ -737,8 +815,15 @@ impl Ledger {
                     Status::Failed(decode_failure(&r.get::<_, String>(3)?, r.get(4)?))
                 }
             };
-            let tx_hashes = hashes(r, 5)?;
-            Ok(Report { status, tx_hashes })
+            Ok(Report {
+                status,
+                tx_hashes: hashes(r, 5)?,
+                root: match (r.get(6)?, r.get(7)?) {
+                    (false, _) => None,
+                    (true, true) => Some(Root::Waiting),
+                    (true, false) => Some(Root::Skipped),
+                },
+            })
         };
         Ok(self.db().query_row(sql, [&id[..]], row).optional()?)
     }
@@ -811,8 +896,8 @@ fn stored(db: &Connection, id: B256) -> Result<Option<State>, Refusal> {
         .filter(|s| *s != State::Failed))
 }
 
-/// Check that `identity`'s row is free for `id`: there is none, or a failed one.
-/// `IdentityBusy` when another request has it. When `id` itself is stored, its state.
+/// Check that `identity`'s rows are free for `id`: there are none, or failed ones.
+/// `IdentityBusy` when another request has one. When `id` itself is stored, its state.
 #[allow(clippy::result_large_err)] // the `Refusal` that `relay` returns
 fn admit(
     db: &Connection,
@@ -822,12 +907,12 @@ fn admit(
     if let Some(stored) = stored(db, id)? {
         return Ok(Some(stored));
     }
-    let sql = "SELECT id, status FROM identities WHERE platform = ?1 AND id_node = ?2";
-    let row = |r: &Row| Ok((b256(r, 0)?, state(r, 1)?));
-    let found = db.query_row(sql, [&platform[..], &id_node[..]], row);
+    let sql = "SELECT id FROM identities WHERE platform = ?1 AND id_node = ?2 \
+               AND status != 'failed' ORDER BY step LIMIT 1";
+    let found = db.query_row(sql, [&platform[..], &id_node[..]], |r| b256(r, 0));
     match found.optional().map_err(ledger_failure)? {
-        Some((id, state)) if state != State::Failed => Err(Refusal::IdentityBusy { id }),
-        _ => Ok(None),
+        Some(id) => Err(Refusal::IdentityBusy { id }),
+        None => Ok(None),
     }
 }
 
@@ -872,12 +957,13 @@ fn insert_queued(
         word(owed),
         word(checked.surcharge),
         !owed.is_zero(),
-        client
+        client,
+        word(checked.reserved)
     ];
     db.execute(
         "INSERT OR REPLACE INTO identities (platform, id_node, id, wallet, tx, net, l1, \
-         deadline, owed, surcharge, repay, client_key, status) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'queued')",
+         deadline, owed, surcharge, repay, client_key, reserved, status) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'queued')",
         row,
     )?;
     Ok(())
@@ -1097,15 +1183,15 @@ fn decode_failure(name: &str, detail: Option<Vec<u8>>) -> Refusal {
 }
 
 /// The columns that [`refund`] reads.
-const REFUND: &str = "net, l1, owed, surcharge";
+const REFUND: &str = "net, l1, owed, surcharge, reserved";
 
 /// The refund in the [`REFUND`] columns, from column `i`.
 fn refund(row: &Row, i: usize) -> rusqlite::Result<Refund> {
     let net = u256(row, i)?;
-    let (owed, surcharge) = (u256(row, i + 2)?, u256(row, i + 3)?);
+    let kept = [u256(row, i + 2)?, u256(row, i + 3)?, u256(row, i + 4)?];
     Ok(Refund {
         net,
-        for_send: net.saturating_sub(owed).saturating_sub(surcharge),
+        for_send: kept.into_iter().fold(net, U256::saturating_sub),
         l1_bound: u256(row, i + 1)?,
     })
 }

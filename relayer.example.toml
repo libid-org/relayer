@@ -93,6 +93,9 @@ repay_gas_limit = 300000
 # session_gas_limit, at most max_gas_limit. A sign-in is limited so too while onboarding
 # is unsponsored.
 login_gas = 1800000
+# Optional, 10s by default: the longest root delay of a wallet whose queued root
+# operation the relayer executes too, as a second step that the batch's refund pays for.
+max_root_delay = "10s"
 # Optional, off by default: per-IP windows of every batch's gas, keyed on the
 # rightmost X-Forwarded-For entry, IPv6 at its /48; a relay without the header is
 # refused. Only behind a proxy that appends it, such as an AWS ALB.

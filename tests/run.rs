@@ -136,7 +136,7 @@ fn settings_it_cannot_run_with_are_refused() {
         move |n: &str| (n == name).then(|| value.to_owned())
     };
     #[rustfmt::skip]
-    let rows: [(&str, &str, &str, &str); 31] = [
+    let rows: [(&str, &str, &str, &str); 32] = [
         ("poll_interval = \"1s\"", "poll_interval = \"0s\"", "", "poll_interval"),
         ("concurrency_limit = 64", "concurrency_limit = 0", "", "concurrency_limit"),
         ("request_timeout = \"30s\"", "request_timeout = \"0s\"", "", "request_timeout"),
@@ -166,6 +166,7 @@ fn settings_it_cannot_run_with_are_refused() {
         ("repay_gas_limit = 300000", "repay_gas_limit = 0", "", "repay_gas_limit is 0"),
         ("login_gas = 1800000", "login_gas = 0", "", "login_gas is 0"),
         ("login_gas = 1800000", "login_gas = 8000001", "", ""),
+        ("max_root_delay = \"10s\"", "max_root_delay = \"1500ms\"", "", "max_root_delay 1.5s is not whole seconds"),
         ("per_node_gas = \"2M/1h,15M/24h\"", "per_node_gas = \"2M\"", "", "<limit>/<window>"),
         ("# per_ip_gas", "per_ip_gas", "", "per_ip is off"),
     ];

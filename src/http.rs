@@ -99,6 +99,8 @@ use crate::{
     relay::{
         Error,
         Relayer,
+        Report,
+        Root,
         Status,
         Stop,
     },
@@ -299,6 +301,7 @@ async fn config<P: Provider + 'static>(State(s): S<P>) -> Answer {
         "inclusionWindowSeconds": c.inclusion_window.as_secs(),
         "quoteValiditySeconds": c.quote_validity.as_secs(),
         "queueWaitSeconds": c.queue_wait.as_secs(),
+        "maxRootDelaySeconds": c.max_root_delay.as_secs(),
     }))
     .into_response())
 }
@@ -313,6 +316,7 @@ async fn quote<P: Provider + 'static>(State(s): S<P>, body: Bytes) -> Answer {
         "relayer": r.config().relayer,
         "callGas": q.call_gas,
         "gasLimit": q.gas_limit,
+        "rootGasLimit": q.root_gas,
         "maxFeePerGas": q.max_fee_per_gas.to_string(),
         "l1FeeBound": q.l1_fee_bound.to_string(),
         "minRefund": q.min_refund.to_string(),
@@ -348,7 +352,7 @@ async fn relay<P: Provider + 'static>(
 async fn status<P: Provider + 'static>(State(s): S<P>, Path(id): Path<String>) -> Answer {
     let id = id.parse::<B256>();
     let id = id.map_err(|_| error(C::BAD_REQUEST, "BadRequest", "an id is 32 bytes"))?;
-    let report = s
+    let mut report = s
         .relayer
         .status(id)
         .await
@@ -361,6 +365,18 @@ async fn status<P: Provider + 'static>(State(s): S<P>, Path(id): Path<String>) -
                 error(C::SERVICE_UNAVAILABLE, "Ledger", "the ledger failed")
             }
         })?;
+    let root = report.root.take().map(|root| match root {
+        Root::Waiting => json!({ "status": "waiting" }),
+        Root::Skipped => json!({ "status": "skipped" }),
+        Root::Step(step) => reported(*step),
+    });
+    let mut body = reported(report);
+    body["root"] = root.into();
+    Ok(Json(body).into_response())
+}
+
+/// One step's status, its transactions, and its block or its error.
+fn reported(report: Report) -> Value {
     let mut body = json!({ "txHashes": report.tx_hashes });
     body["status"] = match report.status {
         Status::Queued => "queued".into(),
@@ -375,7 +391,7 @@ async fn status<P: Provider + 'static>(State(s): S<P>, Path(id): Path<String>) -
             "failed".into()
         }
     };
-    Ok(Json(body).into_response())
+    body
 }
 
 async fn health<P: Provider + 'static>(State(s): S<P>) -> Response {

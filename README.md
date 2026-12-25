@@ -27,14 +27,16 @@ running relayer, whose writes wait up to 5 s for it.
 (`platformId`, `idNode`): `create`'s, or the wallet's `genesisIdentity()` for
 an existing wallet, whatever its salt. The row holds the identity's request,
 its signed send and cancels, written before each broadcast, then what its
-receipt spent and repaid. A charged row is dropped `receipt_lag_blocks` after
-its receipt, so a reorg that removes it has it sent again and charged anew; a
-failed one an hour after it failed.
+receipt spent and repaid. A request's second step has a row of its own beside
+it. A charged row is dropped `receipt_lag_blocks` after its receipt, so a
+reorg that removes it has it sent again and charged anew; a failed one an hour
+after it failed.
 
 - An identity has one request in flight: another is `IdentityBusy` until the
-  row is dropped or failed. Before its check, a relay answers only for its own
-  id; busy answers after it, so a batch the wallet's key did not sign is
-  refused by its check and learns nothing of the identity's request.
+  row is dropped or failed, and its second step's too. Before its check, a
+  relay answers only for its own id; busy answers after it, so a batch the
+  wallet's key did not sign is refused by its check and learns nothing of the
+  identity's request.
 - Each charge is booked, in the transaction that stores it, in a one-row
   ledger and in the identity's debt. The ledger's `spent` adds the send's gas
   and L1 fee, plus its value when its refund was skipped; its `repaid` adds
@@ -81,9 +83,9 @@ means. Durations are humantime (`"10s"`); wei amounts are decimal strings.
 Relative paths are read from the file's directory. Loading refuses, naming the
 setting, an empty `supported_releases`, a zero `block_time`, `poll_interval`,
 `request_timeout`, `tick_timeout` or `concurrency_limit`, an
-`inclusion_window`, `quote_validity`, `queue_wait` or `loss_hold` not in whole
-seconds, a `tip_percentile` outside 50 to 90, an `inclusion_window` under two
-`block_time`s, a `max_cancel_fee_percent` under 1.1 × `max_fee_percent`, a
+`inclusion_window`, `quote_validity`, `queue_wait`, `loss_hold` or
+`max_root_delay` not in whole seconds, a `tip_percentile` outside 50 to 90, an
+`inclusion_window` under two `block_time`s, a `max_cancel_fee_percent` under 1.1 × `max_fee_percent`, a
 `max_gas_limit` above 2^24 (EIP-7825), an `l1_margin_percent` under
 100, a `receipt_lag_blocks` or `node_error_ticks` of 0, a fixed `fee_params`
 with a `denominator` or `elasticity` of 0, a `session_gas_limit`
@@ -146,10 +148,10 @@ On `[http] port`:
 
 | Route                  | Body                     | Answer |
 | ---------------------- | ------------------------ | ------ |
-| `GET /v1/config`       |                          | `200` chain id, relayer (the refund address), factory, registry, supported releases, limits (`maxGasLimit`, `sessionGasLimit`, `repayGasLimit`, `loginGas`, `signInGasLimit`, …), `feePercent` |
-| `POST /v1/quote`       | `{wallet, create?, data}` | `200 {relayer, callGas, gasLimit, maxFeePerGas, l1FeeBound, minRefund, surcharge, debt, validUntil}` |
+| `GET /v1/config`       |                          | `200` chain id, relayer (the refund address), factory, registry, supported releases, limits (`maxGasLimit`, `sessionGasLimit`, `repayGasLimit`, `loginGas`, `signInGasLimit`, `maxRootDelaySeconds`, …), `feePercent` |
+| `POST /v1/quote`       | `{wallet, create?, data}` | `200 {relayer, callGas, gasLimit, rootGasLimit, maxFeePerGas, l1FeeBound, minRefund, surcharge, debt, validUntil}` |
 | `POST /v1/relay`       | `{wallet, create?, data, gasLimit}` | `202 {id, status}` |
-| `GET /v1/relay/{id}`   |                          | `200 {status, txHashes, blockNumber?, reverted?, error?}` |
+| `GET /v1/relay/{id}`   |                          | `200 {status, txHashes, blockNumber?, reverted?, error?, root}` |
 | `GET /health`          |                          | `200 OK`, or `503` once no tick succeeded for `tick_timeout` and ten poll intervals |
 
 The API answers CORS preflights from any origin, for `GET` and `POST` with a
@@ -182,6 +184,20 @@ exceeds.
 A quote's `minRefund` is the gas price; the client signs a refund of at least
 `value + minRefund + surcharge + debt`, `debt` its identity's, and a send's fee
 cap comes from the refund less the surcharge and the debt.
+
+A batch that queues one root operation of its own wallet (`queueRoot`), whose root
+delay is at most `max_root_delay` (`/v1/config`'s `maxRootDelaySeconds`), gets a second
+step: once the operation is ready, the relayer sends the wallet's `executeRoot` for it,
+once, at a gas limit of 150,000 (the quote's `rootGasLimit`, 0 without a second step).
+`minRefund` and `l1FeeBound` cover both steps, and a relay needs a refund for both. The
+status' `root` is null without a second step. Else its `status` is `waiting` until the
+batch lands, then the step's own, as a request's, beside its `txHashes`; `skipped` when
+the batch brought none: it failed, was cancelled or reverted, or did not repay. A step
+is `failed` when it is not sent: the operation is gone, executed or cancelled by
+someone else (`RootOperationUnknown`), it takes more gas, or what the refund kept no
+longer covers it. The refund keeps the step's worst cost whatever becomes of it, so a
+step leaves no debt. With a longer delay, or several operations in one batch, their
+owner has each executed another way.
 
 Session batches count their gas in their identity's windows, `per_node_gas`:
 over a full one a relay is `WindowFull` until it ends (`args.until`). A batch with a
@@ -361,6 +377,9 @@ before requests in flight finish.
   after that read first fails. One that mines a send in one block with the
   key's next counts both sends' costs and refunds in the first one's charge: a
   paid send whose next one reverts there is charged to its identity as unpaid.
+- A reorg that removes a batch and its second step, both lost by the node, has
+  the step cancelled, as it does not run until the batch lands again: the
+  operation stays queued in the wallet.
 - A reorg that moves a charged send to another block keeps the charge of its
   first block: a batch that reverts in its new block stays booked as
   refunded.

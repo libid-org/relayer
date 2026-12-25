@@ -38,6 +38,7 @@ use crate::{
         outer,
         refunds,
         reverted,
+        second_step,
         target,
         under_max,
         under_max_value,
@@ -79,14 +80,17 @@ pub struct Quote {
     pub call_gas: Vec<u64>,
     /// The gas limit the refund is priced for.
     pub gas_limit: u64,
+    /// The gas limit of the second step the refund is priced for too, 0 without one:
+    /// `executeRoot` of the operation the batch queues.
+    pub root_gas: u64,
     /// The fee cap the refund is priced at: the floor, the base fee grown by its most
     /// until `valid_until` and over the inclusion window, plus the tip, but no more than
     /// a send's cap, M × the base fee grown until `valid_until`, unless that is under
     /// the floor.
     pub max_fee_per_gas: u128,
-    /// The L1 fee bound with its margin.
+    /// The L1 fee bound with its margin, of both steps.
     pub l1_fee_bound: U256,
-    /// `gas_limit × max_fee_per_gas + l1_fee_bound`.
+    /// `(gas_limit + root_gas) × max_fee_per_gas + l1_fee_bound`.
     pub min_refund: U256,
     /// `fee_percent` of `min_refund` while the ledger's losses exceed its repayments.
     pub surcharge: U256,
@@ -119,15 +123,16 @@ impl Draft {
             let value = message.value;
             let target = target(provider, config, wallet, create, &self.data, value);
             let parts = (&message, &authorization, &executions[..]);
-            let (call, kind, identity) = tokio::join!(
+            let (call, kind, identity, second) = tokio::join!(
                 target,
                 kind(provider, config, wallet, parts),
-                genesis(provider, wallet, create)
+                genesis(provider, wallet, create),
+                second_step(provider, config, wallet, &executions)
             );
             let call = call?;
-            Ok((call, kind?, identity?))
+            Ok((call, kind?, identity?, second?))
         };
-        let ((call, kind, identity), header, tip) = tokio::try_join!(
+        let ((call, kind, identity, second), header, tip) = tokio::try_join!(
             target,
             gas::latest(provider),
             gas::tip(provider, config.tip_percentile),
@@ -165,13 +170,15 @@ impl Draft {
         let max_fee_per_gas = floor.saturating_add(tip).min(cap).max(floor);
         let latest = BlockId::latest();
         let l1 = gas::l1_fee_bound(provider, config, &call, gas_limit, latest);
-        let l1_fee_bound = l1.await?;
-        let min_refund = gas::cost(gas_limit, max_fee_per_gas, l1_fee_bound);
+        let (root_gas, root_l1) = second;
+        let l1_fee_bound = l1.await? + root_l1;
+        let min_refund = gas::cost(gas_limit + root_gas, max_fee_per_gas, l1_fee_bound);
         let terms = terms(identity).map_err(Refusal::Node)?;
         terms.admit(kind)?;
         Ok(Quote {
             call_gas,
             gas_limit,
+            root_gas,
             max_fee_per_gas,
             l1_fee_bound,
             min_refund,
