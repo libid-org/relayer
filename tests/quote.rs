@@ -738,7 +738,7 @@ async fn an_existing_wallet_is_relayed_signing_in_again_or_by_a_live_session() {
 }
 
 /// A live session's batch that links another identity to its wallet may take
-/// `PROOF_GAS` over `session_gas_limit`, at most `max_gas_limit`, and fills no window of
+/// `login_gas` over `session_gas_limit`, at most `max_gas_limit`, and fills no window of
 /// its identity's session gas: it lands over both, and the identity is linked.
 #[tokio::test]
 async fn a_live_sessions_link_has_room_for_a_proof() {
@@ -763,7 +763,7 @@ async fn a_live_sessions_link_has_room_for_a_proof() {
     let path = db("link");
     let r = Relayer::start(o.relayer.clone(), config, &path).await;
     let r = r.unwrap();
-    let most = 100_000 + relayer::config::PROOF_GAS;
+    let most = 100_000 + o.config().login_gas;
     let over = r.relay(&o.request_at(&data, most + 1).await).await;
     let named = matches!(over, Err(Refusal::GasLimitTooHigh { max }) if max == most);
     assert!(named, "{over:?}");
@@ -773,6 +773,66 @@ async fn a_live_sessions_link_has_room_for_a_proof() {
     let linked = keccak256((o.stack.platform, identity(1).0).abi_encode());
     let wallet = IWebWallet::new(o.wallet, &o.owner);
     assert!(wallet.isLinked(linked).call().await.unwrap(), "not linked");
+}
+
+/// A person who lost a wallet takes an identity off it from their new one: the login
+/// that removes the old wallet's sessions has the same room there.
+#[tokio::test]
+async fn a_login_on_another_wallet_has_room_for_a_proof() {
+    let mut o = Onboarding::new(true).await;
+    o.land(&o.sign(&o.onboarding()).await, o.value).await;
+    let (lost, key, version) = (o.wallet, key_of(&o.k), o.version);
+    o.other_identity(1).await;
+    o.land(&o.sign(&o.onboarding()).await, o.value).await;
+    let none = Bytes::new();
+    let remove = stub_payload(&StubPayload {
+        ceremonyVersion: 1,
+        operationDomain: REMOVE_SESSIONS_DOMAIN,
+        authorizationNonce: B256::repeat_byte(9),
+        transactionData: transaction_data(o.chain_id, lost, o.wallet, &none, &admin()),
+    });
+    let remove = (o.stack.platform, version, remove, admin());
+    let remove = IWebWallet::removeSessionsByLoginCall::new(remove).abi_encode();
+    let refund = o.repay(o.value + U256::from(CLAIMED / 100));
+    let calls = vec![call(lost, o.value, remove), refund];
+    let b = Batch(calls, o.value, vec![&o.k], None);
+    let config = Config {
+        session_gas_limit: 100_000,
+        ..o.config()
+    };
+    let q = o.quote_with(&config, &b).await;
+    let data = o.authorize(&b, Some(&q.call_gas)).await;
+    o.send(&o.request_at(&data, q.gas_limit).await).await;
+    let lost = IWebWallet::new(lost, &o.owner);
+    let session = lost.sessionOf(key).call().await.unwrap();
+    assert_eq!(session.identity, B256::ZERO, "its session is live");
+}
+
+/// Where onboarding is unsponsored, a sign-in has room for each login it carries, up to
+/// 3 of them.
+#[tokio::test]
+async fn each_login_of_a_sign_in_has_room_for_its_proof() {
+    let o = Onboarding::new(true).await;
+    o.land(&o.sign(&o.onboarding()).await, o.value).await;
+    let config = Config {
+        sponsor_onboarding: false,
+        ..o.config()
+    };
+    for (n, logins) in [(1, 1), (2, 2), (3, 3), (4, 3)] {
+        let keys: Vec<_> = (0..n).map(|_| PrivateKeySigner::random()).collect();
+        let calls = keys.iter().zip(2u8..).map(|(k, i)| o.login(&key_of(k), i));
+        let value = o.value * U256::from(n);
+        let refund = o.repay(value + U256::from(CLAIMED / 100));
+        let calls = calls.chain([refund]).collect();
+        let b = Batch(calls, value, keys.iter().collect(), None);
+        o.quote_with(&config, &b).await;
+        let most = config.session_gas_limit + logins * config.login_gas;
+        let data = o.authorize(&b, Some(&vec![CALL_GAS; n + 1])).await;
+        let request = o.request_at(&data, most + 1).await;
+        let over = request.check_with(&o.relayer, &config, owing_nothing).await;
+        let named = matches!(over, Err(Refusal::GasLimitTooHigh { max }) if max == most);
+        assert!(named, "{n} logins: {over:?}");
+    }
 }
 
 /// Only a live session's link to its own wallet has that room: another contract's
@@ -823,13 +883,15 @@ async fn a_link_that_proves_nothing_has_a_session_batchs_gas() {
 }
 
 /// Where onboarding is unsponsored, a wallet that never had a session gets no sign-in,
-/// with code or without, and another's is capped at `sign_in_gas_limit`.
+/// with code or without, and another's is capped at `login_gas` over
+/// `session_gas_limit`.
 #[tokio::test]
 async fn unsponsored_only_a_wallet_that_had_a_session_signs_in() {
     let o = Onboarding::new(true).await;
-    let capped = |sponsor_onboarding, sign_in_gas_limit| Config {
+    let capped = |sponsor_onboarding, limit| Config {
         sponsor_onboarding,
-        sign_in_gas_limit,
+        session_gas_limit: 1,
+        login_gas: limit - 1,
         ..o.config()
     };
     let unsponsored = capped(false, o.config().max_gas_limit);

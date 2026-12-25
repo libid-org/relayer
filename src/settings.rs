@@ -26,13 +26,13 @@ use crate::{
         FeeParams,
         L1Fee,
         FEE_PERCENT,
+        LOGIN_GAS,
         LOSS_HOLD,
         PER_IP_GAS,
         PER_NODE_GAS,
         QUEUE_WAIT,
         REPAY_GAS_LIMIT,
         SESSION_GAS_LIMIT,
-        SIGN_IN_GAS_LIMIT,
         TICK_TIMEOUT,
     },
     http::Limits,
@@ -148,8 +148,8 @@ fn repay_gas_limit() -> u64 {
     REPAY_GAS_LIMIT
 }
 
-fn sign_in_gas_limit() -> u64 {
-    SIGN_IN_GAS_LIMIT
+fn login_gas() -> u64 {
+    LOGIN_GAS
 }
 
 fn per_node_gas() -> WindowLimits {
@@ -196,8 +196,8 @@ struct Limit {
     #[serde(default = "repay_gas_limit")]
     repay_gas_limit: u64,
     sponsor_onboarding: Option<bool>,
-    #[serde(default = "sign_in_gas_limit")]
-    sign_in_gas_limit: u64,
+    #[serde(default = "login_gas")]
+    login_gas: u64,
     max_gas_limit: u64,
     #[serde(default)]
     max_value: Option<U256>,
@@ -264,7 +264,7 @@ impl Settings {
             (http.concurrency_limit == 0, "[http] concurrency_limit"),
             (limits.session_gas_limit == 0, "[limits] session_gas_limit"),
             (limits.repay_gas_limit == 0, "[limits] repay_gas_limit"),
-            (limits.sign_in_gas_limit == 0, "[limits] sign_in_gas_limit"),
+            (limits.login_gas == 0, "[limits] login_gas"),
         ];
         if let Some((_, name)) = zero.iter().find(|(zero, _)| *zero) {
             return Err(format!("{name} is 0: set it above 0").into());
@@ -330,7 +330,7 @@ impl Settings {
             session_gas_limit: limits.session_gas_limit,
             repay_gas_limit: limits.repay_gas_limit,
             sponsor_onboarding: limits.sponsor_onboarding.unwrap_or(chain.chain_id != 1),
-            sign_in_gas_limit: limits.sign_in_gas_limit,
+            login_gas: limits.login_gas,
             tick_timeout: state.tick_timeout,
         };
         config.validate()?;

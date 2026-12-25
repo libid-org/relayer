@@ -88,9 +88,8 @@ seconds, a `tip_percentile` outside 50 to 90, an `inclusion_window` under two
 100, a `receipt_lag_blocks` or `node_error_ticks` of 0, a fixed `fee_params`
 with a `denominator` or `elasticity` of 0, a `session_gas_limit`
 or `repay_gas_limit` of 0 or
-over `max_gas_limit` or `per_node_gas`'s smallest window, a `sign_in_gas_limit`
-of 0 or, with onboarding unsponsored, over `max_gas_limit`, a `max_gas_limit` over
-`per_ip_gas`'s, `per_ip_gas` without `per_ip`, `sponsor_onboarding = true` on
+over `max_gas_limit` or `per_node_gas`'s smallest window, a `login_gas` of 0, a
+`max_gas_limit` over `per_ip_gas`'s, `per_ip_gas` without `per_ip`, `sponsor_onboarding = true` on
 chain 1, an API port equal to `metrics_port`, and an empty `RELAYER_RPC_URL`,
 `[chain] rpc_url`, `RELAYER_SIGNER` or `[key] signer`.
 
@@ -147,7 +146,7 @@ On `[http] port`:
 
 | Route                  | Body                     | Answer |
 | ---------------------- | ------------------------ | ------ |
-| `GET /v1/config`       |                          | `200` chain id, relayer (the refund address), factory, registry, supported releases, limits (`maxGasLimit`, `sessionGasLimit`, `repayGasLimit`, `signInGasLimit`, …), `feePercent` |
+| `GET /v1/config`       |                          | `200` chain id, relayer (the refund address), factory, registry, supported releases, limits (`maxGasLimit`, `sessionGasLimit`, `repayGasLimit`, `loginGas`, `signInGasLimit`, …), `feePercent` |
 | `POST /v1/quote`       | `{wallet, create?, data}` | `200 {relayer, callGas, gasLimit, maxFeePerGas, l1FeeBound, minRefund, surcharge, debt, validUntil}` |
 | `POST /v1/relay`       | `{wallet, create?, data, gasLimit}` | `202 {id, status}` |
 | `GET /v1/relay/{id}`   |                          | `200 {status, txHashes, blockNumber?, reverted?, error?}` |
@@ -162,17 +161,18 @@ identity proof: a top-level call of the wallet (itself or `address(0)`) to
 had a session, as a new wallet's onboarding does. With
 `sponsor_onboarding = false`, the default on chain 1, a wallet that never had a
 session, with code or without, is `OnboardingUnsponsored`, and any other's
-sign-in is at most `sign_in_gas_limit` (`/v1/config`'s `signInGasLimit`). A
-proven identity can still leave two logins, or a link and a login, unpaid there:
-the first loss is its debt, and the second, lost while repaying it, is
-`RepayFailed` from then on. It
+sign-in is at most a session batch's limit for its logins (`/v1/config`'s
+`signInGasLimit` with one). A proven identity can still leave two batches with
+logins unpaid there: the first loss is its debt, and the second, lost while
+repaying it, is `RepayFailed` from then on. It
 also pays for a session batch: one of an
 existing factory wallet whose every signature is by a session live at the
 batch's `at`, at most 16 sessions, at most `session_gas_limit` (`/v1/config`'s
 `sessionGasLimit`), its refund calls `(relayer, R, "")`
-anywhere in it and summed. A session batch that calls its wallet's
-`linkIdentity` may take 1,600,000 gas more, up to `max_gas_limit`: room for one
-real proof, with its bind and claim. Anything else is `SignInMissing`, quoted or
+anywhere in it and summed. Each login it carries, up to 3, adds `login_gas`
+(`loginGas`) to that limit, up to `max_gas_limit`: a top-level call to a login
+function of its own wallet or another of the factory's, such as `linkIdentity` or
+`removeSessionsByLogin`. Anything else is `SignInMissing`, quoted or
 relayed. A below-quorum draft's dummy signature stops its run before the
 session rules' check, so a quote adds that check's gas for a draft that carries
 call proofs: `WalletGas::rules` from libid-contracts' wallet gas snapshot, a native
@@ -184,9 +184,8 @@ A quote's `minRefund` is the gas price; the client signs a refund of at least
 cap comes from the refund less the surcharge and the debt.
 
 Session batches count their gas in their identity's windows, `per_node_gas`:
-over a full one a relay is `WindowFull` until it ends (`args.until`). A link,
-like a sign-in, does not: each takes a fresh proof, which the wallet registry
-spends. With
+over a full one a relay is `WindowFull` until it ends (`args.until`). A batch with a
+login does not: each login takes a fresh proof, which the wallet registry spends. With
 `per_ip = true`, every relay names its client in its rightmost
 `X-Forwarded-For` entry, an IPv6 address keyed at its /48, or is refused as
 `BadRequest`; every batch counts in its client's windows, `per_ip_gas`, and

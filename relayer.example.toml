@@ -81,15 +81,18 @@ concurrency_limit = 64
 [limits]
 # Optional, this by default: the gas one identity's session batches may be sponsored
 # per window, as `<count>/<window>` entries; K, M and G count in powers of ten. A
-# batch over a full window is WindowFull. Sign-in and link batches, which take a
-# fresh proof, do not count.
+# batch over a full window is WindowFull. A batch with a login, which takes a fresh
+# proof, does not count.
 per_node_gas = "2M/1h,15M/24h"
 # Optional, 1000000 and 300000 by default: the highest gas limit of a session batch,
 # signed only by live sessions of an existing wallet, and of a repay batch, refund
-# calls only. Each at most per_node_gas's smallest window. A session batch that links
-# an identity to its wallet may take 1600000 more, for its proof.
+# calls only. Each at most per_node_gas's smallest window.
 session_gas_limit = 1000000
 repay_gas_limit = 300000
+# Optional, 1800000 by default: what each login of a batch, up to 3, adds to
+# session_gas_limit, at most max_gas_limit. A sign-in is limited so too while onboarding
+# is unsponsored.
+login_gas = 1800000
 # Optional, off by default: per-IP windows of every batch's gas, keyed on the
 # rightmost X-Forwarded-For entry, IPv6 at its /48; a relay without the header is
 # refused. Only behind a proxy that appends it, such as an AWS ALB.
@@ -102,9 +105,6 @@ loss_hold = "24h"
 # Optional, true by default except on chain 1: whether the first sign-in of a wallet
 # that never had a session is sponsored; else OnboardingUnsponsored. Never on chain 1.
 # sponsor_onboarding = false
-# Optional, 2200000 by default: the highest gas limit of a sign-in while onboarding is
-# unsponsored. At most max_gas_limit, which caps it otherwise.
-# sign_in_gas_limit = 2200000
 # The highest gas limit a request may be priced for: a real-proof onboarding's
 # createAndExecute is priced near 5.6M.
 max_gas_limit = 8000000

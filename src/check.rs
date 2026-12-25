@@ -39,7 +39,10 @@ use libid_contracts::{
         ExecuteAuthorization,
         ExecuteMessage,
         Execution,
-        IWebWallet,
+        IWebWallet::{
+            self,
+            IWebWalletCalls,
+        },
         WalletFactory,
         AUTHORIZED_MODE,
     },
@@ -52,10 +55,7 @@ use libid_contracts::{
 use serde::Deserialize;
 
 use crate::{
-    config::{
-        Config,
-        PROOF_GAS,
-    },
+    config::Config,
     gas,
 };
 
@@ -81,12 +81,11 @@ pub type Identity = (B256, B256);
 /// What the relayer pays for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// A batch that signs its wallet in.
-    SignIn,
-    /// A session batch that links an identity to its wallet, on a fresh proof.
-    Link,
-    /// A batch of an existing wallet signed only by sessions live at its `at`.
-    Session,
+    /// A batch that signs its wallet in, with this many [`logins`].
+    SignIn(u64),
+    /// A batch of an existing wallet signed only by sessions live at its `at`, with this
+    /// many [`logins`].
+    Session(u64),
     /// A session batch of refund calls only.
     Repay,
 }
@@ -94,23 +93,24 @@ pub enum Kind {
 impl Kind {
     /// Whether the batch may repay its identity's debt: a repay batch or a sign-in.
     pub(crate) fn repays(self) -> bool {
-        matches!(self, Self::SignIn | Self::Repay)
+        !matches!(self, Self::Session(_))
     }
 
-    /// Whether its gas counts in its identity's windows.
+    /// Whether its gas counts in its identity's windows: not with a login, whose fresh
+    /// proof bounds it.
     pub(crate) fn windowed(self) -> bool {
-        matches!(self, Self::Session | Self::Repay)
+        matches!(self, Self::Session(0) | Self::Repay)
     }
 
     /// The highest gas limit of its kind.
     pub(crate) fn max_gas(self, config: &Config) -> u64 {
         match self {
-            Self::SignIn if config.sponsor_onboarding => config.max_gas_limit,
-            Self::SignIn => config.sign_in_gas_limit,
-            Self::Link => config
-                .max_gas_limit
-                .min(config.session_gas_limit + PROOF_GAS),
-            Self::Session => config.session_gas_limit,
+            Self::SignIn(_) if config.sponsor_onboarding => config.max_gas_limit,
+            Self::SignIn(logins) | Self::Session(logins) => config
+                .login_gas
+                .saturating_mul(logins)
+                .saturating_add(config.session_gas_limit)
+                .min(config.max_gas_limit),
             Self::Repay => config.repay_gas_limit,
         }
     }
@@ -442,7 +442,7 @@ fn refund(executions: &[Execution], relayer: Address) -> Option<U256> {
 /// What the relayer pays for: a batch that signs its wallet in, unless the wallet never
 /// had a session where onboarding is unsponsored; else a batch of an existing wallet whose
 /// every signature is by a session live at its `at`, a repay batch when its calls are
-/// all refunds, a link when one is the wallet's `linkIdentity`; else `SignInMissing`.
+/// all refunds; else `SignInMissing`.
 pub(crate) async fn kind<P: Provider>(
     provider: &P,
     config: &Config,
@@ -454,10 +454,11 @@ pub(crate) async fn kind<P: Provider>(
     ),
 ) -> Result<Kind, Refusal> {
     let new = provider.get_code_at(wallet).await.map_err(node)?.is_empty();
+    let logins = logins(provider, config, wallet, executions).await?;
     match signed_in(provider, wallet, new, executions).await {
-        Ok(()) if config.sponsor_onboarding => Ok(Kind::SignIn),
+        Ok(()) if config.sponsor_onboarding => Ok(Kind::SignIn(logins)),
         Ok(()) => match had_session(provider, wallet, new).await? {
-            true => Ok(Kind::SignIn),
+            true => Ok(Kind::SignIn(logins)),
             false => Err(Refusal::OnboardingUnsponsored),
         },
         Err(Refusal::SignInMissing) if !new => {
@@ -466,12 +467,9 @@ pub(crate) async fn kind<P: Provider>(
                 return Err(Refusal::SignInMissing);
             }
             let repays = refunds(executions, config.relayer).count() == executions.len();
-            let links =
-                calls_own(wallet, executions, IWebWallet::linkIdentityCall::SELECTOR);
             Ok(match repays && !executions.is_empty() {
                 true => Kind::Repay,
-                false if links => Kind::Link,
-                false => Kind::Session,
+                false => Kind::Session(logins),
             })
         }
         Err(e) => Err(e),
@@ -504,13 +502,44 @@ async fn live<P: Provider>(
     Ok(true)
 }
 
-/// Whether the batch has a top-level call of its wallet, itself or `address(0)`, to
-/// `selector`.
-fn calls_own(wallet: Address, executions: &[Execution], selector: [u8; 4]) -> bool {
-    let mut own = executions
+/// The most logins that raise a batch's gas limit.
+const LOGINS: usize = 3;
+
+/// How many logins the batch carries, up to [`LOGINS`]: its top-level calls of a login
+/// function, on its own wallet or another of the factory's. Each takes a fresh proof,
+/// which the wallet registry spends.
+async fn logins<P: Provider>(
+    provider: &P,
+    config: &Config,
+    wallet: Address,
+    executions: &[Execution],
+) -> Result<u64, Refusal> {
+    let mut logins = 0;
+    for e in executions.iter().filter(|e| takes_login(e)).take(LOGINS) {
+        let own = e.target == wallet || e.target == Address::ZERO;
+        let counts = own || {
+            let target = check_target(provider, config.factory, e.target);
+            matches!(target.await.map_err(node)?, Some(Target::FactoryWallet(_)))
+        };
+        logins += u64::from(counts);
+    }
+    Ok(logins)
+}
+
+/// Whether `e` calls a wallet function that takes a login: a platform, a verifier's
+/// version and a payload first.
+fn takes_login(e: &Execution) -> bool {
+    let calls = IWebWalletCalls::SELECTORS
         .iter()
-        .filter(|e| e.target == wallet || e.target == Address::ZERO);
-    own.any(|e| e.callData.starts_with(&selector))
+        .zip(IWebWalletCalls::SIGNATURES);
+    let mut called = calls.filter(|(selector, _)| e.callData.starts_with(*selector));
+    called.any(|(_, signature)| is_login(signature))
+}
+
+/// Whether the function of this `signature` takes a login.
+fn is_login(signature: &str) -> bool {
+    let types = signature.split(['(', ',', ')']).skip(1);
+    types.take(3).eq(["bytes32", "uint16", "bytes"])
 }
 
 /// `SignInMissing` unless the batch signs its wallet in: a top-level call of the wallet,
@@ -523,7 +552,12 @@ async fn signed_in<P: Provider>(
     new: bool,
     executions: &[Execution],
 ) -> Result<(), Refusal> {
-    let calls = |selector| calls_own(wallet, executions, selector);
+    let own = executions
+        .iter()
+        .filter(|e| e.target == wallet || e.target == Address::ZERO)
+        .filter_map(|e| e.callData.get(..4));
+    let selectors: Vec<&[u8]> = own.collect();
+    let calls = |selector: [u8; 4]| selectors.contains(&&selector[..]);
     if calls(IWebWallet::addSessionByLoginCall::SELECTOR) {
         return Ok(());
     }
@@ -851,5 +885,23 @@ mod tests {
         };
         let refused = refusal(TransportError::ErrorResp(resp));
         assert!(matches!(refused, Refusal::Reverted { .. }), "{refused:?}");
+    }
+
+    #[test]
+    fn the_wallets_login_functions_are_told_by_their_arguments() {
+        let takes = |selector: &[u8; 4]| {
+            takes_login(&Execution {
+                callData: selector.to_vec().into(),
+                ..Default::default()
+            })
+        };
+        let logins = IWebWalletCalls::SELECTORS.iter().filter(|s| takes(s));
+        let names = logins.filter_map(|s| IWebWalletCalls::name_by_selector(*s));
+        let mut names: Vec<_> = names.collect();
+        names.sort_unstable();
+        let known = ["addSessionByLogin", "linkIdentity", "removeSessionsByLogin"];
+        assert_eq!(names, known, "the contracts' login functions changed");
+        assert!(is_login("link(bytes32,uint16,bytes)"));
+        assert!(!is_login("link(bytes32,uint16,bytes32,bytes)"));
     }
 }

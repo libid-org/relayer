@@ -9,8 +9,6 @@ use alloy::primitives::{
 use libid_limits::WindowLimits;
 use serde::Deserialize;
 
-use crate::check::Kind;
-
 /// The send-to-inclusion window a production chain is configured with. The fee
 /// covers the base fee's growth over it and the quote's validity: ×1.49 on Base.
 pub const INCLUSION_WINDOW: Duration = Duration::from_secs(10);
@@ -52,14 +50,9 @@ pub const FEE_PERCENT: u64 = 10;
 /// swap's 250k more.
 pub const SESSION_GAS_LIMIT: u64 = 1_000_000;
 
-/// What a session batch that links an identity may take over `session_gas_limit`: one
-/// real proof. With its bind and claim, a passkey's link is quoted at 2.31M on anvil on
-/// X's proof, and at 2.41M on GitHub's.
-pub const PROOF_GAS: u64 = 1_600_000;
-
-/// The highest gas limit of a sign-in while onboarding is unsponsored: a passkey's login
-/// on a real X proof is quoted at 2.03M on anvil, and GitHub's verifier adds 80k.
-pub const SIGN_IN_GAS_LIMIT: u64 = 2_200_000;
+/// What each login of a batch may take over `session_gas_limit`: one on a real GitHub
+/// proof, the dearest, adds 1.79M to a quote on anvil.
+pub const LOGIN_GAS: u64 = 1_800_000;
 
 /// The highest gas limit of a repay batch, refund calls only: a below-quorum refund is
 /// relayed at 163k on anvil, a passkey's 16k more.
@@ -210,16 +203,16 @@ pub struct Config {
     /// How long a batch that does not repay holds its client IP for identities that
     /// never repaid one, as `ClientHeld`.
     pub loss_hold: Duration,
-    /// The highest gas limit of a session batch; [`PROOF_GAS`] more for a link.
+    /// The highest gas limit of a session batch without a login, and what a sign-in may
+    /// take beyond its logins while onboarding is unsponsored.
     pub session_gas_limit: u64,
     /// The highest gas limit of a repay batch.
     pub repay_gas_limit: u64,
     /// Whether the first sign-in of a wallet that never had a session is sponsored;
     /// never on chain 1.
     pub sponsor_onboarding: bool,
-    /// The highest gas limit of a sign-in while onboarding is unsponsored, else
-    /// `max_gas_limit`.
-    pub sign_in_gas_limit: u64,
+    /// What each login of a batch adds to its highest gas limit, up to `max_gas_limit`.
+    pub login_gas: u64,
     /// The most a tick may take: past it, the tick is dropped where it stands.
     pub tick_timeout: Duration,
 }
@@ -260,7 +253,7 @@ impl Config {
             session_gas_limit: SESSION_GAS_LIMIT,
             repay_gas_limit: REPAY_GAS_LIMIT,
             sponsor_onboarding: true,
-            sign_in_gas_limit: SIGN_IN_GAS_LIMIT,
+            login_gas: LOGIN_GAS,
             tick_timeout: TICK_TIMEOUT,
         };
         let window = config.blocks(config.inclusion_window);
@@ -299,12 +292,6 @@ impl Config {
                 node,
             ),
             ("max_gas_limit", self.max_gas_limit, "per_ip_gas", ip),
-            (
-                "sign_in_gas_limit",
-                Kind::SignIn.max_gas(self),
-                "per_ip_gas",
-                ip,
-            ),
         ];
         for (cap, gas, windows, limits) in caps {
             let smallest = limits.and_then(WindowLimits::smallest);
