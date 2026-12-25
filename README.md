@@ -163,13 +163,16 @@ had a session, as a new wallet's onboarding does. With
 `sponsor_onboarding = false`, the default on chain 1, a wallet that never had a
 session, with code or without, is `OnboardingUnsponsored`, and any other's
 sign-in is at most `sign_in_gas_limit` (`/v1/config`'s `signInGasLimit`). A
-proven identity can still leave two logins unpaid there: the first loss is its
-debt, and the second, lost while repaying it, is `RepayFailed` from then on. It
+proven identity can still leave two logins, or a link and a login, unpaid there:
+the first loss is its debt, and the second, lost while repaying it, is
+`RepayFailed` from then on. It
 also pays for a session batch: one of an
 existing factory wallet whose every signature is by a session live at the
 batch's `at`, at most 16 sessions, at most `session_gas_limit` (`/v1/config`'s
 `sessionGasLimit`), its refund calls `(relayer, R, "")`
-anywhere in it and summed. Anything else is `SignInMissing`, quoted or
+anywhere in it and summed. A session batch that calls its wallet's
+`linkIdentity` may take 1,600,000 gas more, up to `max_gas_limit`: room for one
+real proof, with its bind and claim. Anything else is `SignInMissing`, quoted or
 relayed. A below-quorum draft's dummy signature stops its run before the
 session rules' check, so a quote adds that check's gas for a draft that carries
 call proofs: `WalletGas::rules` from libid-contracts' wallet gas snapshot, a native
@@ -181,7 +184,9 @@ A quote's `minRefund` is the gas price; the client signs a refund of at least
 cap comes from the refund less the surcharge and the debt.
 
 Session batches count their gas in their identity's windows, `per_node_gas`:
-over a full one a relay is `WindowFull` until it ends (`args.until`). With
+over a full one a relay is `WindowFull` until it ends (`args.until`). A link,
+like a sign-in, does not: each takes a fresh proof, which the wallet registry
+spends. With
 `per_ip = true`, every relay names its client in its rightmost
 `X-Forwarded-For` entry, an IPv6 address keyed at its /48, or is refused as
 `BadRequest`; every batch counts in its client's windows, `per_ip_gas`, and

@@ -81,12 +81,13 @@ concurrency_limit = 64
 [limits]
 # Optional, this by default: the gas one identity's session batches may be sponsored
 # per window, as `<count>/<window>` entries; K, M and G count in powers of ten. A
-# batch over a full window is WindowFull. Sign-in batches, which take a fresh proof,
-# do not count.
+# batch over a full window is WindowFull. Sign-in and link batches, which take a
+# fresh proof, do not count.
 per_node_gas = "2M/1h,15M/24h"
 # Optional, 1000000 and 300000 by default: the highest gas limit of a session batch,
 # signed only by live sessions of an existing wallet, and of a repay batch, refund
-# calls only. Each at most per_node_gas's smallest window.
+# calls only. Each at most per_node_gas's smallest window. A session batch that links
+# an identity to its wallet may take 1600000 more, for its proof.
 session_gas_limit = 1000000
 repay_gas_limit = 300000
 # Optional, off by default: per-IP windows of every batch's gas, keyed on the

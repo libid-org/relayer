@@ -52,6 +52,11 @@ pub const FEE_PERCENT: u64 = 10;
 /// swap's 250k more.
 pub const SESSION_GAS_LIMIT: u64 = 1_000_000;
 
+/// What a session batch that links an identity may take over `session_gas_limit`: one
+/// real proof. With its bind and claim, a passkey's link is quoted at 2.31M on anvil on
+/// X's proof, and at 2.41M on GitHub's.
+pub const PROOF_GAS: u64 = 1_600_000;
+
 /// The highest gas limit of a sign-in while onboarding is unsponsored: a passkey's login
 /// on a real X proof is quoted at 2.03M on anvil, and GitHub's verifier adds 80k.
 pub const SIGN_IN_GAS_LIMIT: u64 = 2_200_000;
@@ -205,7 +210,7 @@ pub struct Config {
     /// How long a batch that does not repay holds its client IP for identities that
     /// never repaid one, as `ClientHeld`.
     pub loss_hold: Duration,
-    /// The highest gas limit of a session batch.
+    /// The highest gas limit of a session batch; [`PROOF_GAS`] more for a link.
     pub session_gas_limit: u64,
     /// The highest gas limit of a repay batch.
     pub repay_gas_limit: u64,
