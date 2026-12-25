@@ -77,6 +77,9 @@ use crate::{
 /// the row.
 const FAILED_KEPT: Duration = Duration::from_secs(3600);
 
+/// How long after it is ready a second step that is refused may wait to be sent.
+const STEP_WAIT: Duration = Duration::from_secs(600);
+
 /// The `dimension` of an identity's gas windows.
 const NODE_GAS: &str = "node-gas";
 
@@ -84,7 +87,7 @@ const NODE_GAS: &str = "node-gas";
 const IP_GAS: &str = "ip-gas";
 
 /// The schema version a database must have, in `PRAGMA user_version`.
-const VERSION: i32 = 13;
+const VERSION: i32 = 14;
 
 /// The tables, created in a new database.
 const SCHEMA: &str = include_str!("schema.sql");
@@ -293,15 +296,6 @@ impl Attempt {
     }
 }
 
-/// A second step to queue.
-pub(crate) struct Second {
-    pub(crate) tx: TransactionRequest,
-    pub(crate) l1_bound: U256,
-    /// The time its operation is ready at.
-    pub(crate) ready_at: u64,
-    pub(crate) deadline: u64,
-}
-
 /// The id of the second step of the request `id`.
 fn second(id: B256) -> B256 {
     keccak256(id)
@@ -481,27 +475,42 @@ impl Ledger {
         Ok(State::Queued)
     }
 
-    /// Queue the second step of `id`, on what `id`'s refund keeps for it. One still
-    /// queued is replaced, as its batch may land again at another time; one that was sent
-    /// or failed stays.
-    pub(crate) fn queue_second(&self, id: B256, step: &Second) -> Result<(), Error> {
+    /// Queue `tx`, the second step of `id`, for `ready_at`, on what `id`'s refund keeps
+    /// for it: its fees are bounded as it is sent. One still queued is replaced, as its
+    /// batch may land again at another time; one that was sent or failed stays.
+    pub(crate) fn queue_second(
+        &self,
+        id: B256,
+        tx: &TransactionRequest,
+        ready_at: u64,
+    ) -> Result<(), Error> {
         self.db().execute(
             "INSERT OR REPLACE INTO identities (platform, id_node, step, id, wallet, tx, \
-             net, l1, owed, surcharge, reserved, repay, deadline, not_before, status) \
-             SELECT platform, id_node, 1, ?2, wallet, ?3, reserved, ?4, zeroblob(32), \
-             zeroblob(32), zeroblob(32), 0, ?5, ?6, 'queued' FROM identities \
+             net, l1, owed, surcharge, reserved, repay, deadline, not_before, \
+             retry_until, status) \
+             SELECT platform, id_node, 1, ?2, wallet, ?3, reserved, zeroblob(32), \
+             zeroblob(32), zeroblob(32), zeroblob(32), 0, ?4, ?5, ?5 + ?6, 'queued' \
+             FROM identities \
              WHERE id = ?1 AND NOT EXISTS \
              (SELECT 1 FROM identities WHERE id = ?2 AND status != 'queued')",
             params![
                 &id[..],
                 &second(id)[..],
-                serde_json::to_string(&step.tx)?,
-                word(step.l1_bound),
-                step.deadline,
-                step.ready_at
+                serde_json::to_string(tx)?,
+                i64::MAX, // `executeRoot` has no deadline
+                ready_at,
+                STEP_WAIT.as_secs()
             ],
         )?;
         Ok(())
+    }
+
+    /// Put off `id`, a queued second step, by a second, while it may wait at `now`. False
+    /// after that, and for a batch.
+    pub(crate) fn put_off(&self, id: B256, now: u64) -> Result<bool, Error> {
+        let sql = "UPDATE identities SET not_before = ?2 + 1 \
+                   WHERE id = ?1 AND ?2 < retry_until";
+        Ok(self.db().execute(sql, params![&id[..], now])? == 1)
     }
 
     /// The next request to send at `now`: a second step that is ready, else the oldest.
@@ -688,8 +697,8 @@ impl Ledger {
         let was = db.query_row(sql, [&id[..]], |r| state(r, 0))?;
         db.execute(
             "UPDATE identities SET at = iif(status = ?2, at, unixepoch()), status = ?2, \
-             block = ?3, reverted = ?4, failure = ?5, detail = ?6, block_hash = ?7 \
-             WHERE id = ?1",
+             done = 0, block = ?3, reverted = ?4, failure = ?5, detail = ?6, \
+             block_hash = ?7 WHERE id = ?1",
             params![&id[..], to.text(), block, reverted, failure, detail, hash],
         )?;
         self.book(&db, id, charge.flatten())?;
@@ -759,20 +768,24 @@ impl Ledger {
         Ok(store_charge(db, id, charge)?)
     }
 
-    /// Drop what is done: charged rows `lag` blocks after their receipt, but not before
-    /// their second step's, failed ones after [`FAILED_KEPT`], and the windows and holds
-    /// that ended.
+    /// Drop what is done: charged rows `lag` blocks after their receipt, failed ones after
+    /// [`FAILED_KEPT`], and the windows and holds that ended. A batch's row stays, `done`,
+    /// as long as its second step's, for [`Self::report`].
     pub(crate) fn prune(&self, head: &Head, lag: u64) -> Result<(), Error> {
         let mut db = self.db();
         let tx = db.transaction()?;
         tx.execute(
-            "DELETE FROM identities WHERE \
-             (loss IS NOT NULL AND block + ?1 <= ?2 AND NOT EXISTS \
-             (SELECT 1 FROM identities s WHERE s.platform = identities.platform \
-             AND s.id_node = identities.id_node AND s.step > identities.step \
-             AND s.status != 'failed' AND (s.loss IS NULL OR s.block + ?1 > ?2))) \
+            "UPDATE identities SET done = 1 \
+             WHERE (loss IS NOT NULL AND block + ?1 <= ?2) \
              OR (status = 'failed' AND at <= unixepoch() - ?3)",
             params![lag, head.number, FAILED_KEPT.as_secs()],
+        )?;
+        tx.execute(
+            "DELETE FROM identities WHERE done AND NOT EXISTS \
+             (SELECT 1 FROM identities s WHERE s.platform = identities.platform \
+             AND s.id_node = identities.id_node AND s.step > identities.step \
+             AND NOT s.done)",
+            [],
         )?;
         for table in ["windows", "counted"] {
             tx.execute(
@@ -896,8 +909,9 @@ fn stored(db: &Connection, id: B256) -> Result<Option<State>, Refusal> {
         .filter(|s| *s != State::Failed))
 }
 
-/// Check that `identity`'s rows are free for `id`: there are none, or failed ones.
-/// `IdentityBusy` when another request has one. When `id` itself is stored, its state.
+/// Check that `identity`'s rows are free for `id`: there are none, or failed or done
+/// ones. `IdentityBusy` with the batch's id when another request has one. When `id`
+/// itself is stored, its state.
 #[allow(clippy::result_large_err)] // the `Refusal` that `relay` returns
 fn admit(
     db: &Connection,
@@ -907,8 +921,9 @@ fn admit(
     if let Some(stored) = stored(db, id)? {
         return Ok(Some(stored));
     }
-    let sql = "SELECT id FROM identities WHERE platform = ?1 AND id_node = ?2 \
-               AND status != 'failed' ORDER BY step LIMIT 1";
+    let sql = "SELECT b.id FROM identities b JOIN identities s \
+               USING (platform, id_node) WHERE platform = ?1 AND id_node = ?2 \
+               AND s.status != 'failed' AND NOT s.done ORDER BY b.step LIMIT 1";
     let found = db.query_row(sql, [&platform[..], &id_node[..]], |r| b256(r, 0));
     match found.optional().map_err(ledger_failure)? {
         Some(id) => Err(Refusal::IdentityBusy { id }),

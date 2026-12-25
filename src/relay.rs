@@ -50,7 +50,10 @@ use alloy::{
     },
     providers::Provider,
     rpc::types::TransactionRequest,
-    sol_types::SolValue,
+    sol_types::{
+        SolError,
+        SolValue,
+    },
 };
 use libid_contracts::bindings::wallet::IWebWallet;
 use libid_limits::ClientKey;
@@ -67,7 +70,6 @@ use crate::{
         vouched,
         Refusal,
         Request,
-        ROOT_GAS,
     },
     config::Config,
     gas::{
@@ -82,7 +84,6 @@ use crate::{
         Ledger,
         Queued,
         Refund,
-        Second,
         Sent,
         State,
     },
@@ -537,7 +538,7 @@ impl<P: Provider> Relayer<P> {
                     unread.insert(id, first);
                 }
                 Some(c) if !sent.reserved.is_zero() && !c.refunded.is_zero() => {
-                    self.queue_second(id, &sent, &receipt, head).await?;
+                    self.queue_second(id, &sent, block, &receipt).await?;
                 }
                 Some(_) => {}
             }
@@ -556,8 +557,8 @@ impl<P: Provider> Relayer<P> {
         &self,
         id: B256,
         sent: &Sent,
+        block: B256,
         receipt: &AnyTransactionReceipt,
-        head: &Head,
     ) -> Result<(), Error> {
         let logs = receipt.logs().iter().filter(|l| l.address() == sent.wallet);
         let mut queued =
@@ -565,24 +566,15 @@ impl<P: Provider> Relayer<P> {
         let Some(queued) = queued.next() else {
             return Ok(());
         };
-        let c = &self.config;
-        let ready_at = queued.inner.readyAt.to::<u64>();
-        if ready_at > head.time + c.max_root_delay.as_secs().max(1) {
+        let (c, ready_at) = (&self.config, queued.inner.readyAt.to::<u64>());
+        let landed = self.provider.get_block_by_hash(block).await?;
+        let landed = landed.ok_or("no block of a receipt")?.header.timestamp;
+        if ready_at > landed + c.max_root_delay.as_secs().max(1) {
             return Ok(());
         }
         let tx = execute_root(sent.wallet, queued.inner.id).with_chain_id(c.chain_id);
-        let l1 = gas::l1_fee_bound(&self.provider, c, &tx, ROOT_GAS, head.at());
-        let l1_bound = l1.await.map_err(refused)?;
-        // The fee cap that what the refund keeps for it pays for.
-        let cap = sent.reserved.saturating_sub(l1_bound) / U256::from(ROOT_GAS);
-        let last = ready_at.max(head.time) + c.queue_wait.as_secs();
-        let step = Second {
-            tx: tx.max_fee_per_gas(cap.saturating_to()),
-            l1_bound,
-            ready_at,
-            deadline: self.late(last),
-        };
-        self.ledger.queue_second(id, &step)
+        self.ledger
+            .queue_second(id, &tx.max_fee_per_gas(u128::MAX), ready_at)
     }
 
     /// The receipt of `hash` and its block's hash, once it is in a block. It is read as
@@ -702,7 +694,7 @@ impl<P: Provider> Relayer<P> {
     ///
     /// Its price, target and run are checked again at this block, before it is committed.
     /// A node error on the last two, or a refusal that may pass, holds the queue for
-    /// `node_error_ticks` ticks before the request fails.
+    /// `node_error_ticks` ticks before the request fails. A second step waits instead.
     async fn send(
         &self,
         ticking: &mut Ticking,
@@ -720,7 +712,7 @@ impl<P: Provider> Relayer<P> {
         let l1 = l1.await.map_err(refused)?;
         let cap = match self.fee_cap(&tx, &refund, l1, head) {
             Ok(cap) => cap,
-            Err(refusal) => return self.fail(id, &refusal),
+            Err(refusal) => return self.refuse(&mut ticking.send, id, refusal, head),
         };
         let tip = gas::tip(&self.provider, self.config.tip_percentile).await;
         let tx = tx
@@ -732,17 +724,18 @@ impl<P: Provider> Relayer<P> {
         let worst = affordable(&attempt.raw, refund.for_send, l1)?;
         let required = worst + value;
         if balance < required {
-            return self.fail(id, &Refusal::RelayerUnderfunded { balance, required });
+            let refusal = Refusal::RelayerUnderfunded { balance, required };
+            return self.refuse(&mut ticking.send, id, refusal, head);
         }
         let vouched = vouched(&self.provider, &self.config, queued.wallet, create).await;
         let late = self.late(head.time);
         let run = self.runs(&attempt.raw, queued.deadline, head, late).await;
         if let Err(refusal) = vouched.and(run) {
-            return self.strike_send(&mut ticking.send, id, refusal);
+            return self.refuse(&mut ticking.send, id, refusal, head);
         }
         self.ledger.commit(id, &attempt, worst, head)?;
         match self.first_broadcast(&attempt, &refund).await? {
-            Some(refusal) => self.strike_send(&mut ticking.send, id, refusal),
+            Some(refusal) => self.refuse(&mut ticking.send, id, refusal, head),
             None => Ok(false),
         }
     }
@@ -774,27 +767,26 @@ impl<P: Provider> Relayer<P> {
         })
     }
 
-    /// Fail `id` for `refusal`. Always true, for [`Self::send`] to return.
-    fn fail(&self, id: B256, refusal: &Refusal) -> Result<bool, Error> {
-        self.ledger.fail(id, refusal)?;
-        Ok(true)
-    }
-
-    /// Fail `id` for `refusal`. A node error that may pass is the tick's error instead,
-    /// which holds the queue, until it has lasted `node_error_ticks` ticks in a row.
-    fn strike_send(
+    /// Fail `id` for `refusal`, or put off a second step whose refusal may pass, while its
+    /// time lasts. A node error that may pass is the tick's error instead, which holds the
+    /// queue, until it has lasted `node_error_ticks` ticks in a row. Else true, for
+    /// [`Self::send`] to return.
+    fn refuse(
         &self,
         strikes: &mut Strikes,
         id: B256,
         refusal: Refusal,
+        head: &Head,
     ) -> Result<bool, Error> {
         let n = self.config.node_error_ticks;
         match refusal {
+            r if may_pass(&r) && self.ledger.put_off(id, head.time)? => {}
             Refusal::Node(e) if !deterministic(&e) && strikes.strike(id) < n => {
-                Err(e.into())
+                return Err(e.into())
             }
-            refusal => self.fail(id, &refusal),
+            refusal => self.ledger.fail(id, &refusal)?,
         }
+        Ok(true)
     }
 
     /// Replace `last` with a transfer of 0 to the relayer itself, at the same nonce. `l1`
@@ -980,6 +972,17 @@ async fn explained<P: Provider>(
     Ok(())
 }
 
+/// Whether a second step refused for `refusal` may run later.
+fn may_pass(refusal: &Refusal) -> bool {
+    let not_ready = IWebWallet::RootOperationNotReady::SELECTOR;
+    match refusal {
+        Refusal::RefundTooLow { .. } | Refusal::RelayerUnderfunded { .. } => true,
+        Refusal::Reverted { data, .. } => data.starts_with(&not_ready),
+        Refusal::Node(e) => !deterministic(e),
+        _ => false,
+    }
+}
+
 /// The most the send `raw` can cost at the L1 fee bound `l1`. An error when that is over
 /// `net`, what its refund pays for.
 fn affordable(raw: &[u8], net: U256, l1: U256) -> Result<U256, Error> {
@@ -1035,5 +1038,34 @@ mod tests {
         let (net, l1) = (U256::from(703), U256::from(3));
         assert_eq!(affordable(&raw, net, l1).unwrap(), U256::from(703));
         assert!(affordable(&raw, net - U256::ONE, l1).is_err());
+    }
+    #[test]
+    fn a_second_step_waits_only_for_what_may_pass() {
+        let wallet = |data: Vec<u8>| crate::check::reverted(data.into());
+        let id = B256::ZERO;
+        let zero = U256::ZERO;
+        let node = |e: &str| Refusal::Node(format!("the node answered: {e} (-32000)"));
+        let waits = [
+            wallet(IWebWallet::RootOperationNotReady { id }.abi_encode()),
+            Refusal::RefundTooLow {
+                refund: zero,
+                required: zero,
+            },
+            Refusal::RelayerUnderfunded {
+                balance: zero,
+                required: zero,
+            },
+            Refusal::Node("connection reset".into()),
+            node("txpool is full"),
+        ];
+        let fails = [
+            wallet(IWebWallet::RootOperationUnknown { id }.abi_encode()),
+            wallet(IWebWallet::RootOperationVoid { id }.abi_encode()),
+            wallet(vec![]),
+            node("OversizedData"),
+            Refusal::UnknownWallet,
+        ];
+        assert!(waits.iter().all(may_pass), "{waits:?}");
+        assert!(!fails.iter().any(may_pass), "{fails:?}");
     }
 }

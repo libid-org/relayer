@@ -192,6 +192,8 @@ const GONE: u8 = 19;
 /// oversized.
 const AGED: u8 = 20;
 const AGES: u64 = 20;
+/// Mines a block [`AGES`] later before it answers the next receipt.
+const ARRIVES: u8 = 21;
 
 const SLOWLY: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -326,6 +328,13 @@ impl Provider for Racing {
                     fields.insert("blockNumber".into(), serde_json::Value::Null);
                 }
                 return Ok(serde_json::from_value(receipt).unwrap());
+            }
+            if mode == ARRIVES && receipt {
+                self.1.store(0, Ordering::Relaxed);
+                let latest = self.0.get_block_by_number(Default::default()).await?;
+                let at = latest.unwrap().header.timestamp + AGES;
+                self.0.anvil_set_next_block_timestamp(at).await?;
+                self.0.evm_mine(None).await?;
             }
             if mode == GONE && receipt {
                 return Ok(serde_json::from_value(serde_json::Value::Null).unwrap());
@@ -1430,6 +1439,46 @@ async fn a_tick_of_failing_sends_ends_with_the_rest_queued() {
     let failed = |s: &Status| matches!(s, Status::Failed(Refusal::Node(_)));
     assert!(statuses[..2].iter().all(failed), "{statuses:?}");
     assert!(matches!(statuses[2], Status::Queued), "{statuses:?}");
+}
+
+/// A batch that lands in a block that arrives during the tick, seconds after the head the
+/// tick reads, still gets its second step.
+#[tokio::test]
+async fn a_batch_in_a_block_that_arrives_mid_tick_gets_its_second_step() {
+    let o = Onboarding::new(true).await;
+    o.land(&o.sign(&o.onboarding()).await, o.value).await;
+    let (r, mode) = o.armable(&db("arrives")).await;
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let op = IWebWallet::setRootDelayCall::new((5,)).abi_encode();
+    let queue = IWebWallet::queueRootCall::new((op.into(),)).abi_encode();
+    let calls = vec![
+        call(o.wallet, U256::ZERO, queue),
+        o.repay(U256::from(CLAIMED / 100)),
+    ];
+    let b = Batch(calls, U256::ZERO, vec![&o.k], None);
+    let draft = relayer::quote::Draft {
+        wallet: o.wallet,
+        create: None,
+        data: o.authorize(&b, None).await,
+    };
+    let q = r.quote(&draft).await.unwrap();
+    let data = o.authorize(&b, Some(&q.call_gas)).await;
+    let request = o.request_at(&data, q.gas_limit).await;
+    let id = r.relay(&request).await.unwrap();
+    r.tick().await.unwrap();
+    mode.store(ARRIVES, Ordering::Relaxed);
+    for _ in 0..4 {
+        r.tick().await.unwrap();
+        o.owner.evm_mine(None).await.unwrap();
+    }
+    let report = r.status(id).await.unwrap();
+    assert!(
+        matches!(report.status, Status::Included { .. }),
+        "{report:?}"
+    );
+    let wallet = IWebWallet::new(o.wallet, &o.owner);
+    let delay = wallet.rootDelay().call().await.unwrap();
+    assert_eq!(delay, 5, "{:?}", report.root);
 }
 
 /// A send after a failed one in the same tick is checked at the head then: one whose

@@ -30,7 +30,8 @@ its signed send and cancels, written before each broadcast, then what its
 receipt spent and repaid. A request's second step has a row of its own beside
 it. A charged row is dropped `receipt_lag_blocks` after its receipt, so a
 reorg that removes it has it sent again and charged anew; a failed one an hour
-after it failed.
+after it failed. A batch's row stays to be read as long as its second step's,
+without holding its identity.
 
 - An identity has one request in flight: another is `IdentityBusy` until the
   row is dropped or failed, and its second step's too. Before its check, a
@@ -196,9 +197,11 @@ status' `root` is null without a second step. Else its `status` is `waiting` unt
 batch lands, then the step's own, as a request's, beside its `txHashes`; `skipped` when
 the batch brought none: it failed, was cancelled or reverted, or did not repay. A step
 is `failed` when it is not sent: the operation is gone, executed or cancelled by
-someone else (`RootOperationUnknown`), it takes more gas, or what the refund kept no
-longer covers it. The refund keeps the step's worst cost whatever becomes of it, so a
-step leaves no debt. With a longer delay, or several operations in one batch, their
+someone else (`RootOperationUnknown`), reverts, or takes more gas. What may pass keeps
+it `queued` for up to 10 minutes after the operation is ready, its identity busy: a
+base fee over what the refund kept, an operation not ready after all, or a node error.
+One that an outage or a pause held for longer is still tried once. The refund keeps
+the step's worst cost whatever becomes of it, so a step leaves no debt. With a longer delay, or several operations in one batch, their
 owner has each executed another way.
 
 Session batches count their gas in their identity's windows, `per_node_gas`:
@@ -335,7 +338,7 @@ identity registry's and the escrow's addresses.
 - Keep `/metrics` private: it has its own port for that.
 - Watch `libid_relayer_oldest_in_flight_seconds`: a node that refuses sends
   and cancels with errors that name no pool refusal stalls the queue with no
-  tick failing.
+  tick failing. A second step that waits raises it too, for up to 10 minutes.
 - Run one instance per key. The ledger's lock stops a second one on the same
   file, not on another host.
 - Fund the key. Under `min_balance` the relayer pauses sending and answers
@@ -379,6 +382,12 @@ before requests in flight finish.
   after that read first fails. One that mines a send in one block with the
   key's next counts both sends' costs and refunds in the first one's charge: a
   paid send whose next one reverts there is charged to its identity as unpaid.
+- A batch that someone else copies from the public mempool and lands first
+  makes the relayer's own send revert, so it brings no second step: `root` is
+  `skipped`, and the operation, which the refund paid for, stays queued in the
+  wallet.
+- A second step still pending as its inclusion window ends is cancelled, not
+  sent again: a second try could cost more than the refund kept for one.
 - A reorg that removes a batch and its second step, both lost by the node, has
   the step cancelled, as it does not run until the batch lands again: the
   operation stays queued in the wallet.

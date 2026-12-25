@@ -6,6 +6,7 @@
 include!("common/onboarding.rs");
 
 use alloy::primitives::keccak256;
+use libid_contracts::deploy::deploy_with_ctor;
 use relayer::{
     quote::Quote,
     relay::Root,
@@ -136,6 +137,23 @@ impl Onboarding {
         self.mined(execute.send().await.unwrap()).await;
     }
 
+    /// A copy of the wallet's release published as release `version`.
+    async fn publish(&self, version: u64) {
+        self.owner.anvil_set_auto_mine(true).await.unwrap();
+        let (s, artifacts) = (&self.stack, Artifacts::embedded());
+        let deploy = async |name: &str, args: Vec<u8>| {
+            let code = artifacts.bytecode(name).unwrap();
+            let at = deploy_with_ctor(&self.owner, &code, &args, "", None).await;
+            at.unwrap()
+        };
+        let admin = deploy("IdentityAdmin", vec![]).await;
+        let rules = deploy("SessionRules", vec![]).await;
+        let args = (s.factory, s.wallet_registry, version, admin, rules);
+        let release = deploy("WebWallet", args.abi_encode_params()).await;
+        mined!(WalletFactory::new(s.factory, &self.owner).publish(release));
+        self.owner.anvil_set_auto_mine(false).await.unwrap();
+    }
+
     async fn mine(&self, blocks: u64) {
         for _ in 0..blocks {
             self.owner.evm_mine(None).await.unwrap();
@@ -246,6 +264,26 @@ async fn one_signature_unlinks_and_one_raises_the_threshold() {
     assert_eq!((debts(&path), failed_repays(&path)), (U256::ZERO, 0));
 }
 
+/// The two operations that leave a wallet nothing to sign with, or on other code, run in a
+/// second step too: the last admin session's revoke, and a move to the latest release.
+#[tokio::test]
+async fn the_last_admin_goes_and_a_wallet_moves_release_in_a_second_step() {
+    let (o, path, r) = Onboarding::live("root-revoke").await;
+    let revoke = IWebWallet::revokeSessionCall::new((key_of(&o.k),));
+    let id = o.relayed(&r, vec![o.queueing(revoke)]).await;
+    o.settled(&r, id, included).await;
+    let session = o.at().sessionOf(key_of(&o.k)).call().await.unwrap();
+    assert_eq!((session.identity, debts(&path)), (B256::ZERO, U256::ZERO));
+
+    let (o, path, r) = Onboarding::live("root-bump").await;
+    o.publish(2).await;
+    let bump = IWebWallet::bumpCall::new((0,)); // the latest
+    let id = o.relayed(&r, vec![o.queueing(bump)]).await;
+    o.settled(&r, id, included).await;
+    let version = o.at().VERSION().call().await.unwrap();
+    assert_eq!((version, debts(&path)), (2, U256::ZERO));
+}
+
 /// A quote names the second step's gas and its minimum refund pays for it. A relay needs
 /// a refund for both steps, whatever the batch alone costs.
 #[tokio::test]
@@ -342,6 +380,69 @@ async fn a_second_step_that_reverts_costs_its_identity_nothing() {
     let stats = relayer::stats::stats(&path).unwrap();
     assert_eq!(stats.spent, o.costs(&hashes).await);
     assert_eq!((debts(&path), failed_repays(&path)), (U256::ZERO, 0));
+}
+
+/// An operation that needs more gas than a second step has fails at once, unsent: here
+/// the revoke of a key of 500 bytes.
+#[tokio::test]
+async fn an_operation_over_the_steps_gas_fails_at_once() {
+    let (o, path, r) = Onboarding::live("root-over-gas").await;
+    let identity = o
+        .at()
+        .sessionOf(key_of(&o.k))
+        .call()
+        .await
+        .unwrap()
+        .identity;
+    let long = Bytes::from(vec![0xa5; 500]);
+    let add = IWebWallet::addSessionCall::new((identity, long.clone(), admin()));
+    o.aside(vec![call(o.wallet, U256::ZERO, add.abi_encode())])
+        .await;
+    let start = o.relayer_nonce().await;
+    let revoke = IWebWallet::revokeSessionCall::new((long,));
+    let id = o.relayed(&r, vec![o.queueing(revoke.clone())]).await;
+    o.first_step(&r, id).await;
+    o.mine(1).await;
+    r.tick().await.unwrap();
+    let step = second(r.status(id).await.unwrap());
+    assert!(matches!(step.status, Status::Failed(_)), "{step:?}");
+    assert_eq!(o.relayer_nonce().await, start + 1, "sent");
+    o.executed_aside(revoke).await; // at a limit of its own
+    assert_eq!(debts(&path), U256::ZERO);
+}
+
+/// A batch that another account copies and lands first leaves its operation to the
+/// wallet's owner: the relayer's own send reverts, so it logs none. The copy paid the
+/// refund, so the identity owes nothing.
+#[tokio::test]
+async fn a_copied_batch_gets_no_second_step() {
+    let (o, path, r) = Onboarding::live("root-copied").await;
+    let id = o.relayed(&r, o.delaying(5)).await;
+    r.tick().await.unwrap();
+    let start = o.relayer_nonce().await;
+    let sent = o.tx(r.status(id).await.unwrap().tx_hashes[0]).await;
+    let ahead = 100_000_000_000;
+    let copy = TransactionRequest::default()
+        .with_from(o._anvil.addresses()[0])
+        .with_to(o.wallet)
+        .with_input(sent.inner.input().clone())
+        .with_gas_limit(1_000_000)
+        .with_max_fee_per_gas(ahead)
+        .with_max_priority_fee_per_gas(ahead);
+    let copy = o.owner.send_transaction(copy).await.unwrap();
+    o.mined(copy).await;
+    for _ in 0..3 {
+        r.tick().await.unwrap();
+        o.mine(1).await;
+    }
+    let report = r.status(id).await.unwrap();
+    let lost = matches!(report.status, Status::Included { reverted: true, .. });
+    assert!(
+        lost && matches!(report.root, Some(Root::Skipped)),
+        "{report:?}"
+    );
+    assert_eq!((o.delay().await, debts(&path)), (0, U256::ZERO));
+    assert_eq!(o.relayer_nonce().await, start + 1);
 }
 
 /// A batch that lands without its refund gets no second step, though it logs an operation
@@ -512,13 +613,15 @@ async fn a_delay_that_grew_skips_the_second_step() {
     o.relayed(&r, o.delaying(0)).await;
 }
 
-/// A reorg that lands the batch again, later, moves the operation's time: its queued
-/// second step waits for the new one.
+/// A reorg that lands the batch again, later, may change the operation it queues, here a
+/// move to a release published meanwhile: its queued second step becomes the new one's.
 #[tokio::test]
 async fn a_batch_landed_again_moves_its_second_step() {
     let (o, path, r) = Onboarding::live("root-reorg").await;
+    o.publish(2).await;
     let start = o.relayer_nonce().await;
-    let id = o.relayed(&r, o.delaying(5)).await;
+    let bump = IWebWallet::bumpCall::new((0,)); // the latest
+    let id = o.relayed(&r, vec![o.queueing(bump)]).await;
     r.tick().await.unwrap();
     let snapshot = o.owner.anvil_snapshot().await.unwrap();
     o.mine(1).await;
@@ -526,16 +629,17 @@ async fn a_batch_landed_again_moves_its_second_step() {
     let queued = second(r.status(id).await.unwrap()).status;
     assert!(matches!(queued, Status::Queued), "{queued:?}");
     assert!(o.owner.anvil_revert(snapshot).await.unwrap());
+    o.owner.anvil_drop_all_transactions().await.unwrap();
+    o.publish(3).await;
     r.tick().await.unwrap();
     o.mine_at(o.now().await + 4).await;
     r.tick().await.unwrap();
     let queued = second(r.status(id).await.unwrap()).status;
-    assert!(
-        matches!(queued, Status::Queued),
-        "sent too early: {queued:?}"
-    );
+    let early = !matches!(queued, Status::Queued);
+    assert!(!early, "sent too early: {queued:?}");
     let done = o.settled(&r, id, included).await;
-    assert_eq!((done.tx_hashes.len(), o.delay().await), (1, 5));
+    let version = o.at().VERSION().call().await.unwrap();
+    assert_eq!((done.tx_hashes.len(), version), (1, 3));
     assert_eq!(o.relayer_nonce().await, start + 2);
     assert_eq!(debts(&path), U256::ZERO);
 }
@@ -561,12 +665,13 @@ async fn a_reorg_of_both_steps_leaves_no_debt() {
 }
 
 /// The refund's fee cap is the second step's too, whatever the base fee does meanwhile:
-/// the quoted refund still sends it at three times the base fee, and the least one that
-/// is relayed does not. Not sent, it leaves no debt.
+/// the quoted refund still sends it at three times the base fee. The least one that is
+/// relayed waits for the fee to fall, behind no other batch, for ten minutes at most.
+/// Not sent, it leaves no debt.
 #[tokio::test]
-async fn a_base_fee_that_rose_may_leave_the_second_step_unsent() {
-    for quoted in [true, false] {
-        let (o, path, r) = Onboarding::live("root-base-fee").await;
+async fn a_second_step_waits_for_a_base_fee_that_rose() {
+    for (quoted, falls) in [(true, false), (false, true), (false, false)] {
+        let (mut o, path, r) = Onboarding::live("root-base-fee").await;
         let (q, low) = o.signed(&r, o.delaying(5), U256::from(1)).await;
         let Err(Refusal::RefundTooLow { required, .. }) = r.relay(&low).await else {
             panic!("a refund of 1 wei relayed")
@@ -575,20 +680,153 @@ async fn a_base_fee_that_rose_may_leave_the_second_step_unsent() {
         let (_, request) = o.signed(&r, o.delaying(5), pays).await;
         let id = r.relay(&request).await.unwrap();
         o.first_step(&r, id).await;
+        let landed = o.now().await;
         let head = o.owner.get_block_by_number(Default::default()).await;
-        let base = head.unwrap().unwrap().header.base_fee_per_gas.unwrap();
-        let risen = o
-            .owner
-            .anvil_set_next_block_base_fee_per_gas(u128::from(base) * 3);
-        risen.await.unwrap();
-        o.mine(1).await;
+        let base = u128::from(head.unwrap().unwrap().header.base_fee_per_gas.unwrap());
+        let mined = async |o: &Onboarding, fee: u128, at: u64| {
+            let set = o.owner.anvil_set_next_block_base_fee_per_gas(fee);
+            set.await.unwrap();
+            o.mine_at(at).await;
+        };
+        let step = async || second(r.status(id).await.unwrap()).status;
+        mined(&o, base * 3, landed + 1).await;
         r.tick().await.unwrap();
-        let step = second(r.status(id).await.unwrap()).status;
-        let unsent = matches!(step, Status::Failed(Refusal::RefundTooLow { .. }));
-        assert_eq!(unsent, !quoted, "{step:?}");
-        assert!(!quoted || matches!(step, Status::Sent), "{step:?}");
+        if quoted {
+            assert!(matches!(step().await, Status::Sent));
+            continue;
+        }
+        assert!(matches!(step().await, Status::Queued), "{:?}", step().await);
+        let wallet = o.wallet;
+        o.other_identity(1).await;
+        let other = r.relay(&o.request_for(&o.onboarding()).await).await;
+        r.tick().await.unwrap();
+        let other = r.status(other.unwrap()).await.unwrap().status;
+        assert!(matches!(other, Status::Sent), "held: {other:?}");
+        o.wallet = wallet;
+        mined(&o, base * 3, landed + 2).await;
+        r.tick().await.unwrap();
+        mined(&o, base * 3, landed + 599).await;
+        r.tick().await.unwrap();
+        assert!(matches!(step().await, Status::Queued), "{:?}", step().await);
+        if falls {
+            mined(&o, base, landed + 600).await;
+            o.settled(&r, id, included).await;
+            assert_eq!(o.delay().await, 5);
+        } else {
+            mined(&o, base * 3, landed + 601).await;
+            r.tick().await.unwrap();
+            let low =
+                matches!(step().await, Status::Failed(Refusal::RefundTooLow { .. }));
+            assert!(low, "{:?}", step().await);
+        }
         assert_eq!((debts(&path), failed_repays(&path)), (U256::ZERO, 0));
     }
+}
+
+/// An operation queued again meanwhile is ready later than its batch said: the second
+/// step waits, and executes it then.
+#[tokio::test]
+async fn an_operation_not_ready_on_chain_is_waited_for() {
+    let (o, path, r) = Onboarding::live("root-not-ready").await;
+    o.aside(o.delaying(8)).await;
+    o.executed_aside(IWebWallet::setRootDelayCall::new((8,)))
+        .await;
+    let id = o.relayed(&r, o.delaying(5)).await;
+    o.first_step(&r, id).await;
+    let ready_at = o.now().await + 8;
+    let op = keccak256(IWebWallet::setRootDelayCall::new((5,)).abi_encode());
+    let cancel = IWebWallet::cancelRootCall::new((op,)).abi_encode();
+    o.aside(vec![call(o.wallet, U256::ZERO, cancel)]).await;
+    o.aside(o.delaying(5)).await;
+    let again = o.now().await + 8;
+    for at in [ready_at, again - 1] {
+        o.mine_at(at).await;
+        r.tick().await.unwrap();
+        let step = second(r.status(id).await.unwrap()).status;
+        assert!(matches!(step, Status::Queued), "{step:?}");
+    }
+    let done = o.settled(&r, id, included).await;
+    assert_eq!((done.tx_hashes.len(), o.delay().await), (1, 5));
+    assert_eq!(debts(&path), U256::ZERO);
+}
+
+/// An operation has no deadline: a second step that an outage held for hours is tried
+/// once the relayer is back, whether it had read the batch's receipt or not, and is not
+/// cancelled for its age.
+#[tokio::test]
+async fn a_second_step_outlives_a_long_outage() {
+    for read in [false, true] {
+        let (o, path, r) = Onboarding::live("root-outage").await;
+        let id = o.relayed(&r, o.delaying(5)).await;
+        if read {
+            o.first_step(&r, id).await;
+        } else {
+            r.tick().await.unwrap();
+            o.mine(1).await;
+        }
+        drop(r);
+        o.mine_at(o.now().await + 7200).await;
+        let r = o.restart(&path).await.unwrap();
+        for _ in 0..3 {
+            r.tick().await.unwrap();
+        }
+        let step = second(r.status(id).await.unwrap());
+        assert!(matches!(step.status, Status::Sent), "read {read}: {step:?}");
+        let done = o.settled(&r, id, included).await;
+        assert_eq!((done.tx_hashes.len(), o.delay().await), (1, 5));
+    }
+}
+
+/// A second step that fails is reported with its batch for as long as any failed request,
+/// also when it fails after the batch's own blocks have passed. It holds no later batch.
+#[tokio::test]
+async fn a_second_step_that_fails_late_is_still_reported() {
+    let lag = |c: &mut Config| c.receipt_lag_blocks = 3;
+    for delay in [0, 10] {
+        let (o, path, r) = Onboarding::live_with("root-late", lag).await;
+        o.aside(o.delaying(delay)).await;
+        o.executed_aside(IWebWallet::setRootDelayCall::new((delay,)))
+            .await;
+        // More than its sessions can meet: the wallet refuses it as it executes.
+        let raise = o.queueing(IWebWallet::setThresholdCall::new((9,)));
+        let id = o.relayed(&r, vec![raise]).await;
+        let failed = |s: &Status| matches!(s, Status::Failed(Refusal::Reverted { .. }));
+        o.settled(&r, id, failed).await;
+        o.past_lag(&r).await;
+        o.past_lag(&r).await;
+        let report = r.status(id).await.unwrap();
+        assert!(included(&report.status) && report.tx_hashes.len() == 1);
+        assert!(failed(&second(report).status), "delay {delay}");
+
+        let next = o.relayed(&r, o.delaying(1)).await;
+        o.first_step(&r, next).await;
+        assert!(r.status(id).await.is_err(), "its row is not taken");
+        assert_eq!(debts(&path), U256::ZERO);
+    }
+}
+
+/// A batch kept only for its failed step's report holds its identity again when a deep
+/// reorg puts it back in flight, so no later batch takes the row of its nonce.
+#[tokio::test]
+async fn a_done_batch_back_in_flight_holds_its_identity() {
+    let lag = |c: &mut Config| c.receipt_lag_blocks = 3;
+    let (o, _, r) = Onboarding::live_with("root-deep", lag).await;
+    let raise = o.queueing(IWebWallet::setThresholdCall::new((9,)));
+    let id = o.relayed(&r, vec![raise]).await;
+    r.tick().await.unwrap();
+    let snapshot = o.owner.anvil_snapshot().await.unwrap();
+    let failed = |s: &Status| matches!(s, Status::Failed(_));
+    o.settled(&r, id, failed).await;
+    o.past_lag(&r).await;
+    o.past_lag(&r).await;
+    assert!(o.owner.anvil_revert(snapshot).await.unwrap());
+    r.tick().await.unwrap();
+    let status = r.status(id).await.unwrap().status;
+    assert!(matches!(status, Status::Sent), "{status:?}");
+    let (_, next) = o.signed(&r, o.delaying(1), U256::from(CLAIMED / 100)).await;
+    let busy = r.relay(&next).await;
+    let named = matches!(busy, Err(Refusal::IdentityBusy { id: held }) if held == id);
+    assert!(named, "{busy:?}");
 }
 
 /// On a chain with an L1 fee the refund covers both steps' bounds. A second step is sent

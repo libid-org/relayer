@@ -552,10 +552,10 @@ fn calls_own(e: &Execution, wallet: Address) -> bool {
     e.target == wallet || e.target == Address::ZERO
 }
 
-/// The gas limit of a second step. A root operation takes up to 118k on anvil, the last
-/// admin session's revoke; one that needs more does not run at this limit, so it is not
-/// sent.
-pub(crate) const ROOT_GAS: u64 = 150_000;
+/// The gas limit of a second step. A root operation needs up to 132k, the revoke of a
+/// passkey that is the last admin session; one that needs more than this limit does not
+/// run at it, so it is not sent.
+const ROOT_GAS: u64 = 150_000;
 
 /// The second step of a batch: `wallet`'s `executeRoot(id)`.
 pub(crate) fn execute_root(wallet: Address, id: B256) -> TransactionRequest {
