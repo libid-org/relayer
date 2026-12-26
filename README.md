@@ -150,7 +150,7 @@ On `[http] port`:
 
 | Route                  | Body                     | Answer |
 | ---------------------- | ------------------------ | ------ |
-| `GET /v1/config`       |                          | `200` chain id, relayer (the refund address), factory, registry, supported releases, limits (`maxGasLimit`, `sessionGasLimit`, `repayGasLimit`, `loginGas`, `maxLogins`, `signInGasLimit`, `maxRootDelaySeconds`, …), `feePercent` |
+| `GET /v1/config`       |                          | `200` chain id, relayer (the refund address), factory, registry, supported releases, limits (`maxGasLimit`, `sessionGasLimit`, `repayGasLimit`, `loginGas`, `signInGasLimit`, `maxRootDelaySeconds`, …), `feePercent` |
 | `POST /v1/quote`       | `{wallet, create?, data}` | `200 {relayer, callGas, gasLimit, rootGasLimit, maxFeePerGas, l1FeeBound, minRefund, surcharge, debt, validUntil}` |
 | `POST /v1/relay`       | `{wallet, create?, data, gasLimit}` | `202 {id, status}` |
 | `GET /v1/relay/{id}`   |                          | `200 {status, txHashes, blockNumber?, reverted?, error?, root}` |
@@ -176,10 +176,20 @@ batch's `at`, at most 16 sessions, at most `session_gas_limit` (`/v1/config`'s
 anywhere in it and summed. Each login it carries adds `login_gas`
 (`loginGas`) to that limit, up to `max_gas_limit`: a top-level call to a login
 function of its own wallet or another of the factory's, such as `linkIdentity` or
-`removeSessionsByLogin`. A batch carries at most two logins (`maxLogins`), else it is
-`TooManyLogins`, so a new device cannot sign in to a wallet at a threshold of 3
-through the relayer. Anything else is `SignInMissing`, quoted or
-relayed. A below-quorum draft's dummy signature stops its run before the
+`removeSessionsByLogin`. Room is for as many logins as the wallet's own threshold,
+read from the chain, 1 before the wallet exists, and one more, for a link or a removal
+beside a sign-in; more logins get no more gas. With the example's limits, a new device
+signs in at any threshold up to 4, one login a platform. A batch of over 8 calls is
+priced at twice its gas or so (see `callGas` below), so a sign-in that long is
+`GasLimitTooHigh` where onboarding is unsponsored, and at a threshold of 4 where it is
+sponsored too. Anything else is `SignInMissing`, quoted or relayed.
+
+The largest unpaid batch, by default and with onboarding unsponsored, is 5M gas at a
+threshold of 1, 7M at 2, 9M at 3 and 11M at 4; sponsored, a sign-in may take
+`max_gas_limit` at any. Each login of it spends a fresh real proof, a sign-in's each of
+another account, and the threshold is on chain, raised only by as many platforms' admins.
+
+A below-quorum draft's dummy signature stops its run before the
 session rules' check, so a quote adds that check's gas for a draft that carries
 call proofs: `WalletGas::rules` from libid-contracts' wallet gas snapshot, a native
 refund's and each further call's, which a deeper scope proof or a larger call
@@ -241,8 +251,9 @@ signatures and a zero `callGas` floor per call. A quote's `callGas` is an
 array, one floor per call, the least gas the wallet gives that call: what it
 used and a quarter, measured on cuts of the draft (its first `k` calls) run
 in one block, for batches of up to 8 calls, at most the whole run's gas; a
-longer batch, one whose cuts do not run, or one with a cut billed at its
-EIP-7623 calldata floor, gets the whole run's gas for each. The gas limit is
+longer batch, or one whose cuts do not run, gets the whole run's gas for
+each. Of a cut billed at its EIP-7623 calldata floor, the call after it is
+measured from its calldata alone. The gas limit is
 the most of the run at its margin and, before each call, the gas its cut
 used with the calldata of the calls it leaves out, times `(64/63)^(d−1)` for
 the outer frames' kept 1/64, at that margin, plus
@@ -294,7 +305,7 @@ A refusal is `{"error": {"name", "message", "args"?, "contract"?}}`:
 
 | Status | Names |
 | ------ | ----- |
-| `400`  | `BadRequest`, `NoncanonicalData`, `RefundMissing`, `SignInMissing`, `OnboardingUnsponsored`, `RefundTooLow`, `GasLimitTooLow`, `GasLimitTooHigh`, `TooManyLogins`, `TooLarge`, `ValueTooHigh`, `UnknownWallet`, `UnsupportedRelease`, `Expired`, `DeadlineTooFar`, a reverting batch's decoded error (`Reverted` when unknown) |
+| `400`  | `BadRequest`, `NoncanonicalData`, `RefundMissing`, `SignInMissing`, `OnboardingUnsponsored`, `RefundTooLow`, `GasLimitTooLow`, `GasLimitTooHigh`, `TooLarge`, `ValueTooHigh`, `UnknownWallet`, `UnsupportedRelease`, `Expired`, `DeadlineTooFar`, a reverting batch's decoded error (`Reverted` when unknown) |
 | `402`  | `DebtOwed`: repay `args.debt` first, with a batch of refund calls only or a sign-in |
 | `403`  | `RepayFailed`: a repay of the identity failed; it is not sponsored |
 | `404`  | `UnknownRequest` |

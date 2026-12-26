@@ -89,10 +89,10 @@ per_node_gas = "2M/1h,15M/24h"
 # calls only. Each at most per_node_gas's smallest window.
 session_gas_limit = 1000000
 repay_gas_limit = 300000
-# Optional, 1800000 by default: what each login of a batch, at most 2, adds to
-# session_gas_limit, at most max_gas_limit. A sign-in is limited so too while onboarding
-# is unsponsored.
-login_gas = 1800000
+# Optional, 2000000 by default: what each login of a batch adds to session_gas_limit, at
+# most max_gas_limit, for as many logins as its wallet's threshold and one more. A
+# sign-in is limited so too while onboarding is unsponsored.
+login_gas = 2000000
 # Optional, 10s by default: the longest root delay of a wallet whose queued root
 # operation the relayer executes too, as a second step that the batch's refund pays for.
 max_root_delay = "10s"
@@ -108,9 +108,10 @@ loss_hold = "24h"
 # Optional, true by default except on chain 1: whether the first sign-in of a wallet
 # that never had a session is sponsored; else OnboardingUnsponsored. Never on chain 1.
 # sponsor_onboarding = false
-# The highest gas limit a request may be priced for: a real-proof onboarding's
-# createAndExecute is priced near 5.6M.
-max_gas_limit = 8000000
+# The highest gas limit a request may be priced for: session_gas_limit and five logins,
+# a sign-in at a threshold of 4 with a link. A real-proof onboarding's createAndExecute
+# is priced near 5.6M.
+max_gas_limit = 11000000
 # The most value, in wei, a batch may ask the relayer to front. Unset, no cap.
 # max_value = "10000000000000000"
 # The wallet releases whose AUTHORIZED data the relayer decodes.

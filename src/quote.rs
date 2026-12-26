@@ -151,7 +151,7 @@ impl Draft {
         if !sim.status && !unsigned {
             return Err(reverted(sim.return_data));
         }
-        let each = cuts.as_deref().and_then(|cuts| each(cuts, &executions));
+        let each = cuts.as_deref().map(|cuts| each(cuts, &executions));
         let each = each.unwrap_or_else(|| vec![sim.gas_used; executions.len()]);
         let call_gas: Vec<_> = each.into_iter().map(|g| g.min(sim.gas_used)).collect();
         let before = cuts.map(|cuts| before(&cuts, &executions));
@@ -190,18 +190,19 @@ impl Draft {
 }
 
 /// 1.25 × the gas of each call: the cut after it less the cut before it and its
-/// calldata gas. `None` when a cut used at most its EIP-7623 floor, which hides its
-/// execution.
-fn each(cuts: &[check::Cut], executions: &[Execution]) -> Option<Vec<u64>> {
-    if cuts.iter().any(|(used, floor)| used <= floor) {
-        return None;
-    }
+/// calldata gas. Of a cut before it at its EIP-7623 floor, which hides its execution,
+/// only the calldata.
+fn each(cuts: &[check::Cut], executions: &[Execution]) -> Vec<u64> {
+    let least = |(used, floor): check::Cut| match used > floor {
+        true => used,
+        false => gas::unfloored(floor),
+    };
     let calls = executions
         .iter()
         .map(|e| gas::calldata_gas(&e.abi_encode()));
     let each = cuts.windows(2).zip(calls);
-    let each = each.map(|(c, call)| c[1].0.saturating_sub(c[0].0).saturating_sub(call));
-    Some(each.map(|g| (g * 5).div_ceil(4)).collect())
+    let each = each.map(|(c, call)| c[1].0.saturating_sub(least(c[0]) + call));
+    each.map(|g| (g * 5).div_ceil(4)).collect()
 }
 
 /// The gas the signed batch uses beyond its draft's run: the signatures the draft
@@ -308,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_at_its_calldata_floor_falls_back_to_the_whole_run() {
+    fn a_cut_at_its_calldata_floor_counts_as_its_calldata_before_a_call() {
         // 21000, and 40 a nonzero byte, 10 a zero one.
         assert_eq!(gas::floor(&[1; 100]), 25_000);
         assert_eq!(gas::floor(&[0; 1000]), 31_000);
@@ -317,9 +318,14 @@ mod tests {
         let cuts = [(50_000, 40_000), (80_000, 40_000), (90_000, 40_000)];
         let quarter = |g: u64| (g * 5).div_ceil(4);
         let each_call = vec![quarter(30_000 - call), quarter(10_000 - call)];
-        assert_eq!(each(&cuts, &calls), Some(each_call));
-        // The last cut billed at its floor: call 2's 10_000 shows, not its execution.
-        let cuts = [(50_000, 40_000), (80_000, 40_000), (90_000, 90_000)];
-        assert_eq!(each(&cuts, &calls), None);
+        assert_eq!(each(&cuts, &calls), each_call);
+        // The first two billed at their floors, 1900 and 4900 tokens: they used at least
+        // 21000 and 4 a token, and at most the floor.
+        let cuts = [(40_000, 40_000), (70_000, 70_000), (90_000, 40_000)];
+        let least = vec![
+            quarter(70_000 - 28_600 - call),
+            quarter(90_000 - 40_600 - call),
+        ];
+        assert_eq!(each(&cuts, &calls), least);
     }
 }

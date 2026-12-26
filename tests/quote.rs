@@ -26,6 +26,9 @@ alloy::sol! { function transfer(address to, uint256 amount) returns (bool); }
 const SWALLOWER: &str =
     "366019575a60015560006000600160006000305af1600055005b6117705b6001900380601d5700";
 
+/// A linked account: its platform, verifier version and admin session's key.
+type Account = (B256, u16, PrivateKeySigner);
+
 impl Onboarding {
     /// `calls` after a login, proof `n`, of a key of `n`s: a batch the relayer pays for.
     fn signing_in(&self, n: u8, calls: Vec<Execution>) -> Vec<Execution> {
@@ -35,6 +38,12 @@ impl Onboarding {
 
     /// A link of identity `n` to the wallet, in a batch of its own.
     fn link(&self, n: u8) -> Execution {
+        self.link_of((self.stack.platform, 2 + u16::from(n)), n)
+    }
+
+    /// A link of the account that `platform`'s verifier `version` proves, its proof set
+    /// apart by `n`.
+    fn link_of(&self, (platform, version): (B256, u16), n: u8) -> Execution {
         let wallet = self.wallet;
         let data =
             transaction_data(self.chain_id, wallet, wallet, &Bytes::new(), &admin());
@@ -44,9 +53,104 @@ impl Onboarding {
             authorizationNonce: B256::repeat_byte(n),
             transactionData: data,
         });
-        let link = (self.stack.platform, 2 + u16::from(n), list, admin());
+        let link = (platform, version, list, admin());
         let link = IWebWallet::linkIdentityCall::new(link);
         call(wallet, self.value, link.abi_encode())
+    }
+
+    /// An account of each platform linked, X's the wallet's own, each with an admin
+    /// session: its platform, verifier version and that session's key.
+    async fn every_platform(&self) -> Vec<Account> {
+        use libid_contracts::platform_verifier::PlatformVerifier as P;
+        let artifacts = Artifacts::embedded();
+        let verifiers =
+            CeremonyProofVerifier::new(self.stack.proof_verifier, &self.owner);
+        let mut accounts = vec![(self.stack.platform, self.version, self.k.clone())];
+        for (n, platform) in [P::GitHub, P::Google, P::Telegram].into_iter().enumerate() {
+            let (platform, n) = (platform.platform_id(), 0x61 + n as u8);
+            let fee = U256::from(LINK_FEE);
+            let stub = deploy_stub_platform_verifier(
+                &self.owner,
+                &artifacts,
+                platform,
+                fee,
+                None,
+            );
+            let stub = stub.await.unwrap();
+            mined!(verifiers.setVerifier(platform, 2, stub));
+            let (id, handle) = (B256::repeat_byte(n), B256::repeat_byte(n + 0x10));
+            mined!(StubPlatformVerifier::new(stub, &self.owner).setNodes(id, handle));
+            let link = self.link_of((platform, 2), n);
+            self.run(link, self.value, vec![&self.k]).await;
+            let key = PrivateKeySigner::random();
+            let account = keccak256((platform, id).abi_encode());
+            let add = (account, key_of(&key), admin());
+            let add = IWebWallet::addSessionCall::new(add).abi_encode();
+            let add = call(self.wallet, U256::ZERO, add);
+            self.run(add, U256::ZERO, vec![&self.k]).await;
+            accounts.push((platform, 2, key));
+        }
+        accounts
+    }
+
+    /// `x` alone, signed by `keys` with an ample floor, landed.
+    async fn run(&self, x: Execution, value: U256, keys: Vec<&PrivateKeySigner>) {
+        let b = Batch(vec![x], value, keys, None);
+        let data = self.authorize(&b, Some(&[CALL_GAS])).await;
+        let batch = self.outer(&data, value).await;
+        let batch = batch.from(self._anvil.addresses()[0]);
+        let sent = self.owner.send_transaction(batch).await.unwrap();
+        assert!(sent.get_receipt().await.unwrap().status(), "reverted");
+        self.owner.evm_mine(None).await.unwrap();
+    }
+
+    /// The wallet's threshold raised to `to`, by a root operation of as many of
+    /// `accounts` as it takes.
+    async fn raise_threshold(&self, accounts: &[Account], to: u8) {
+        let now = self.at().threshold().call().await.unwrap();
+        if now != to {
+            let raise = IWebWallet::setThresholdCall::new((to,)).abi_encode();
+            let id = keccak256(&raise);
+            let queue = IWebWallet::queueRootCall::new((raise.into(),)).abi_encode();
+            let queue = call(self.wallet, U256::ZERO, queue);
+            let signers = accounts[..now.into()].iter().map(|(.., key)| key);
+            self.run(queue, U256::ZERO, signers.collect()).await;
+            mined!(self.at().executeRoot(id));
+        }
+        assert_eq!(self.at().threshold().call().await.unwrap(), to);
+    }
+
+    fn at(&self) -> IWebWallet::IWebWalletInstance<&DynProvider> {
+        IWebWallet::new(self.wallet, &self.owner)
+    }
+
+    /// A new device's batch: a login of each of the first accounts, adding a key of
+    /// `keys` that signs it, then `links` and the refund.
+    fn signing_in_with<'a>(
+        &self,
+        accounts: &[Account],
+        keys: &'a [PrivateKeySigner],
+        links: Vec<Execution>,
+    ) -> Batch<'a> {
+        let added: Vec<_> = keys.iter().map(key_of).collect();
+        self.logging_in(accounts, &added, keys, links)
+    }
+
+    /// [`Self::signing_in_with`], the logins adding `added`.
+    fn logging_in<'a>(
+        &self,
+        accounts: &[Account],
+        added: &[Bytes],
+        keys: &'a [PrivateKeySigner],
+        links: Vec<Execution>,
+    ) -> Batch<'a> {
+        let logins = accounts.iter().zip(added).zip(0x20..);
+        let logins = logins
+            .map(|(((p, version, _), key), n)| self.login_of((*p, *version), key, n));
+        let mut calls: Vec<_> = logins.chain(links).collect();
+        let value = self.value * U256::from(calls.len());
+        calls.push(self.repay(value + U256::from(CLAIMED / 100)));
+        Batch(calls, value, keys.iter().collect(), None)
     }
 
     async fn quote_with(&self, config: &Config, b: &Batch<'_>) -> Quote {
@@ -362,10 +466,10 @@ async fn session_batches_are_quoted_within_the_gas_margin() {
     );
 }
 
-/// A batch whose cuts anvil bills at their EIP-7623 calldata floor is quoted the whole
-/// run's gas as `callGas`: the cuts' differences would show the floor, not execution.
+/// A batch whose cuts anvil bills at their EIP-7623 calldata floor, which hides what they
+/// execute, is quoted less than the whole run for each call, and lands at its quote.
 #[tokio::test]
-async fn cuts_at_their_calldata_floor_are_quoted_the_whole_run() {
+async fn a_batch_with_cuts_at_their_calldata_floor_lands_at_its_quote() {
     let o = Onboarding::new(true).await;
     o.land(&o.sign(&o.onboarding()).await, o.value).await;
     let wide = call(Address::repeat_byte(0x55), U256::ZERO, vec![0xff; 40_000]);
@@ -390,7 +494,9 @@ async fn cuts_at_their_calldata_floor_are_quoted_the_whole_run() {
     // The floor of the wide call's bytes and of at most 2000 more.
     let floor = 21_000 + 40 * 40_000;
     assert!((floor..floor + 80_000).contains(&run), "{run}");
-    assert_eq!(q.call_gas, vec![run; b.0.len()]);
+    assert!(q.call_gas.iter().all(|&g| g < run), "{q:?} of {run}");
+    let data = o.authorize(&b, Some(&q.call_gas)).await;
+    o.send(&o.request_at(&data, q.gas_limit).await).await;
 }
 
 /// Floors far beyond the run's margin, on the create path and then on the wallet it
@@ -808,46 +914,86 @@ async fn a_login_on_another_wallet_has_room_for_a_proof() {
     assert_eq!(session.identity, B256::ZERO, "its session is live");
 }
 
-/// Where onboarding is unsponsored, a sign-in has room for each of its logins. A third
-/// one is refused by name, wherever onboarding is sponsored too.
+/// Where onboarding is unsponsored, a sign-in has room for as many logins as its wallet's
+/// threshold, and one link or removal beside them, however many it carries: `(threshold,
+/// logins, links, room)`. Up to that room it lands.
 #[tokio::test]
-async fn each_login_of_a_sign_in_has_room_for_its_proof_up_to_two() {
+async fn a_sign_in_has_room_for_its_wallets_threshold_of_logins_and_one_more() {
     let o = Onboarding::new(true).await;
     o.land(&o.sign(&o.onboarding()).await, o.value).await;
+    let accounts = o.every_platform().await;
     let unsponsored = Config {
         sponsor_onboarding: false,
         ..o.config()
     };
-    for n in 1..=3 {
-        let keys: Vec<_> = (0..n).map(|_| PrivateKeySigner::random()).collect();
-        let calls = keys.iter().zip(2u8..).map(|(k, i)| o.login(&key_of(k), i));
-        let value = o.value * U256::from(n);
-        let refund = o.repay(value + U256::from(CLAIMED / 100));
-        let calls = calls.chain([refund]).collect();
-        let b = Batch(calls, value, keys.iter().collect(), None);
-        let logins = n as u64;
-        let most = unsponsored.session_gas_limit + logins * unsponsored.login_gas;
-        let data = o.authorize(&b, Some(&vec![CALL_GAS; n + 1])).await;
-        let request = o.request_at(&data, most + 1).await;
-        let over = async |c| request.check_with(&o.relayer, c, owing_nothing).await;
-        if n < 3 {
-            o.quote_with(&unsponsored, &b).await;
-            let over = over(&unsponsored).await;
-            let named =
-                matches!(over, Err(Refusal::GasLimitTooHigh { max }) if max == most);
-            assert!(named, "{n} logins: {over:?}");
-            continue;
-        }
-        for config in [&unsponsored, &o.config()] {
-            for refused in [
-                over(config).await.err(),
-                o.try_quote(config, &b).await.err(),
-            ] {
-                let name = refused.map(|r| r.name());
-                assert_eq!(name, Some("TooManyLogins"));
+    for (n, (threshold, logins, links, room)) in (0x40..).zip([
+        (1, 1, 0, 1),
+        (1, 1, 1, 2),
+        (1, 4, 0, 2),
+        (2, 2, 1, 3),
+        (3, 3, 0, 3),
+        (3, 3, 1, 4),
+        (3, 3, 2, 4),
+        (4, 4, 0, 4),
+        (4, 4, 1, 5),
+        (4, 4, 2, 5),
+    ]) {
+        let row = format!("{logins} logins and {links} links at {threshold}");
+        o.raise_threshold(&accounts, threshold).await;
+        let keys: Vec<_> = (0..logins).map(|_| PrivateKeySigner::random()).collect();
+        let other = |i: u8| o.link_of((o.stack.platform, 3 + u16::from(i)), n + 0x40 * i);
+        let b = o.signing_in_with(&accounts, &keys, (0..links).map(other).collect());
+        let q = o.quote_with(&unsponsored, &b).await;
+        let data = o.authorize(&b, Some(&q.call_gas)).await;
+        let over = o.request_at(&data, unsponsored.max_gas_limit).await;
+        let over = over
+            .check_with(&o.relayer, &unsponsored, owing_nothing)
+            .await;
+        let most = unsponsored.session_gas_limit + room * unsponsored.login_gas;
+        let named = matches!(over, Err(Refusal::GasLimitTooHigh { max }) if max == most);
+        assert!(named, "{row}, over {most}: {over:?}");
+        if logins as u64 + u64::from(links) <= room {
+            o.send(&o.request_at(&data, q.gas_limit).await).await;
+            for key in &keys {
+                let session = o.at().sessionOf(key_of(key)).call().await.unwrap();
+                assert!(session.admin, "{row}: no session");
             }
         }
     }
+}
+
+/// A new device's passkeys, whose long signatures hold the first cuts of the batch at
+/// their calldata floor, are quoted call by call: beside the same logins of address
+/// keys, only the longer signatures and their checks.
+#[tokio::test]
+async fn a_sign_in_of_passkeys_is_priced_call_by_call() {
+    let o = Onboarding::new(true).await;
+    o.land(&o.sign(&o.onboarding()).await, o.value).await;
+    let accounts = o.every_platform().await;
+    o.raise_threshold(&accounts, 4).await;
+    let keys: Vec<_> = (0..4).map(|_| PrivateKeySigner::random()).collect();
+    let b = o.signing_in_with(&accounts, &keys, vec![]);
+    let addresses = o.quote_with(&o.config(), &b).await;
+    let passkeys = (1..=4).map(|n| Bytes::from([n; 64])).collect::<Vec<_>>();
+    let b = o.logging_in(&accounts, &passkeys, &keys, vec![]);
+    let data = o.authorize(&b, None).await;
+    let (message, mut signed) = ExecuteMessage::from_authorized_data(&data).unwrap();
+    for (s, key) in signed.signatures.iter_mut().zip(&passkeys) {
+        (s.key, s.signature) = (key.clone(), vec![1; 700].into());
+    }
+    let draft = Draft {
+        wallet: o.wallet,
+        create: None,
+        data: message.authorized_data(signed),
+    };
+    let q = draft
+        .quote_with(&o.relayer, &o.config(), owing_nothing)
+        .await;
+    let q = q.unwrap();
+    // 635 bytes more of each signature at a token's 40 gas and a WebAuthn check, 45k, and
+    // the new session's longer key, 70k.
+    let most = addresses.gas_limit + 4 * (45_000 + 70_000);
+    assert!(q.gas_limit <= most, "{q:?}, over {most}");
 }
 
 /// Only a live session's link to its own wallet has that room: another contract's
