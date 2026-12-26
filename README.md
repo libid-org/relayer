@@ -180,9 +180,9 @@ function of its own wallet or another of the factory's, such as `linkIdentity` o
 read from the chain, 1 before the wallet exists, and one more, for a link or a removal
 beside a sign-in; more logins get no more gas. With the example's limits, a new device
 signs in at any threshold up to 4, one login a platform. A batch of over 8 calls is
-priced at twice its gas or so (see `callGas` below), so a sign-in that long is
-`GasLimitTooHigh` where onboarding is unsponsored, and at a threshold of 4 where it is
-sponsored too. Anything else is `SignInMissing`, quoted or relayed.
+priced at twice its gas or so (see `callGas` below), so most sign-ins that long are
+`GasLimitTooHigh` where onboarding is unsponsored, and where it is sponsored those at a
+threshold of 4, or of 3 with a link. Anything else is `SignInMissing`, quoted or relayed.
 
 The largest unpaid batch, by default and with onboarding unsponsored, is 5M gas at a
 threshold of 1, 7M at 2, 9M at 3 and 11M at 4; sponsored, a sign-in may take
