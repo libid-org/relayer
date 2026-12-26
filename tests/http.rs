@@ -447,11 +447,7 @@ async fn refusals_carry_their_decoded_names() {
     assert_eq!(config["queueWaitSeconds"], o.config().queue_wait.as_secs());
     assert_eq!(config["sessionGasLimit"], o.config().session_gas_limit);
     assert_eq!(config["repayGasLimit"], o.config().repay_gas_limit);
-    assert_eq!(config["signInGasLimit"], config["maxGasLimit"]);
-    let (_, unsponsored) = l1.call("/v1/config", None).await;
-    let (session, login) = (o.config().session_gas_limit, o.config().login_gas);
-    assert_eq!(unsponsored["loginGas"], login);
-    assert_eq!(unsponsored["signInGasLimit"], session + login);
+    assert_eq!(config["loginGas"], o.config().login_gas);
     let mut over = wire(&unclaimed);
     over["gasLimit"] = (max + 1).into();
     let (code, high) = s.call("/v1/relay", Some(over)).await;

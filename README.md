@@ -150,7 +150,7 @@ On `[http] port`:
 
 | Route                  | Body                     | Answer |
 | ---------------------- | ------------------------ | ------ |
-| `GET /v1/config`       |                          | `200` chain id, relayer (the refund address), factory, registry, supported releases, limits (`maxGasLimit`, `sessionGasLimit`, `repayGasLimit`, `loginGas`, `signInGasLimit`, `maxRootDelaySeconds`, …), `feePercent` |
+| `GET /v1/config`       |                          | `200` chain id, relayer (the refund address), factory, registry, supported releases, limits (`maxGasLimit`, `sessionGasLimit`, `repayGasLimit`, `loginGas`, `maxRootDelaySeconds`, …), `feePercent` |
 | `POST /v1/quote`       | `{wallet, create?, data}` | `200 {relayer, callGas, gasLimit, rootGasLimit, maxFeePerGas, l1FeeBound, minRefund, surcharge, debt, validUntil}` |
 | `POST /v1/relay`       | `{wallet, create?, data, gasLimit}` | `202 {id, status}` |
 | `GET /v1/relay/{id}`   |                          | `200 {status, txHashes, blockNumber?, reverted?, error?, root}` |
@@ -165,8 +165,7 @@ identity proof: a top-level call of the wallet (itself or `address(0)`) to
 had a session, as a new wallet's onboarding does. With
 `sponsor_onboarding = false`, the default on chain 1, a wallet that never had a
 session, with code or without, is `OnboardingUnsponsored`, and any other's
-sign-in is at most a session batch's limit for its logins (`/v1/config`'s
-`signInGasLimit` with one). A proven identity can still leave two batches with
+sign-in is at most a session batch's limit for its logins. A proven identity can still leave two batches with
 logins unpaid there: the first loss is its debt, and the second, lost while
 repaying it, is `RepayFailed` from then on. It
 also pays for a session batch: one of an

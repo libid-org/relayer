@@ -515,10 +515,7 @@ impl<P: Provider> Relayer<P> {
             refusal.map(|refusal| format!("it no longer runs: {refusal:?}"))
         };
         if let Some(why) = why {
-            self.cancel(id, &last, refund.l1_bound, head).await?;
-            if !last.cancel {
-                tracing::warn!("cancelling {id}, sent as {}: {why}", last.hash);
-            }
+            self.cancel(id, &last, &why, refund.l1_bound, head).await?;
         }
         unread.map_or(Ok(None), Err)
     }
@@ -806,7 +803,8 @@ impl<P: Provider> Relayer<P> {
     }
 
     /// Replace `last` with a transfer of 0 to the relayer itself, at the same nonce. `l1`
-    /// is the L1 fee bound for the most it can cost.
+    /// is the L1 fee bound for the most it can cost. A send's cancel is logged with `why`
+    /// once it is stored.
     ///
     /// The last cancel is broadcast again while its cap covers the base fee. After that a
     /// new one is signed. Its cap is twice the base fee, within the max cancel fee, and
@@ -816,6 +814,7 @@ impl<P: Provider> Relayer<P> {
         &self,
         id: B256,
         last: &Attempt,
+        why: &str,
         l1: U256,
         head: &Head,
     ) -> Result<(), Error> {
@@ -848,6 +847,9 @@ impl<P: Provider> Relayer<P> {
         let attempt = self.sign(cancel, true).await?;
         let worst = most(&TxEnvelope::decode_2718(&mut &attempt.raw[..])?, l1);
         self.ledger.commit(id, &attempt, worst, head)?;
+        if !last.cancel {
+            tracing::warn!("cancelling {id}, sent as {}: {why}", last.hash);
+        }
         if !self.known(&attempt).await? {
             self.broadcast(&attempt).await;
         }

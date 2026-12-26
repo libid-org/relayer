@@ -90,7 +90,6 @@ use tower_http::{
 
 use crate::{
     check::{
-        Kind,
         Refusal,
         Request,
     },
@@ -291,7 +290,6 @@ async fn config<P: Provider + 'static>(State(s): S<P>) -> Answer {
         "sessionGasLimit": c.session_gas_limit,
         "repayGasLimit": c.repay_gas_limit,
         "loginGas": c.login_gas,
-        "signInGasLimit": Kind::SignIn(1).max_gas(c),
         "maxTransactionBytes": gas::MAX_TX_BYTES,
         "maxValue": c.max_value.map(|v| v.to_string()),
         "maxFeePercent": c.max_fee_percent,
