@@ -36,5 +36,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [dev-dependencies]
 alloy = { version = "2", features = ["json-rpc", "node-bindings", "provider-anvil-api", "signer-local"] }
 libid-contracts = { workspace = true, features = ["testing"] }
+# What compose.yaml's stack deploys: the contracts `ts/`'s client is written for, ahead
+# of the pin above until they are released (see the README).
+stack-contracts = { package = "libid-contracts", git = "https://github.com/libid-org/libID-contracts", rev = "98b0fb303c9d0c5c9ed397c14cf6a0efe7a9c808", features = ["testing"] }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

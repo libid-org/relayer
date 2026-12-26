@@ -1,7 +1,8 @@
 //! The wallet stack on a fresh anvil, and a relayer file for it: compose.yaml's
-//! one-shot `deploy`. Dev only: the stack's verifier is a stub that checks no proof.
-//! Beside the file, `stack.json` names the stack's identity registry and escrow,
-//! which the relayer does not read.
+//! one-shot `deploy`. Dev only: the stack's verifiers, X's at no fee and GitHub's at one,
+//! are stubs that check no proof. Beside the file, `stack.json` names the stack's
+//! wallet registry, identity registry and escrow, which a page reads and the relayer
+//! does not.
 //!
 //! Run again with the file's factory deployed, it leaves both be; on an anvil that is
 //! neither fresh nor deployed by it, it refuses.
@@ -9,6 +10,7 @@
 use std::path::PathBuf;
 
 use alloy::{
+    primitives::U256,
     providers::{
         Provider,
         ProviderBuilder,
@@ -16,14 +18,22 @@ use alloy::{
     signers::local::PrivateKeySigner,
 };
 use clap::Parser;
-use libid_contracts::{
-    testing::deploy_wallet_stack,
-    Artifacts,
-};
 use relayer::{
     relay::Error,
     settings::Settings,
 };
+use stack_contracts::{
+    bindings::ceremony::CeremonyProofVerifier,
+    platform_verifier::PlatformVerifier,
+    testing::{
+        deploy_stub_platform_verifier,
+        deploy_wallet_stack,
+    },
+    Artifacts,
+};
+
+/// What GitHub's stub charges for a login, in wei.
+const GITHUB_FEE: u64 = 1_000_000_000_000;
 
 #[derive(Parser)]
 struct Args {
@@ -66,7 +76,19 @@ async fn main() -> Result<(), Error> {
     if provider.get_transaction_count(owner).await? != 0 {
         return Err("the deployer has sent before: start a fresh anvil".into());
     }
-    let stack = deploy_wallet_stack(&provider, &Artifacts::embedded(), owner).await?;
+    let artifacts = Artifacts::embedded();
+    let stack = deploy_wallet_stack(&provider, &artifacts, owner).await?;
+    let (github, fee) = (
+        PlatformVerifier::GitHub.platform_id(),
+        U256::from(GITHUB_FEE),
+    );
+    let stub =
+        deploy_stub_platform_verifier(&provider, &artifacts, github, fee, None).await?;
+    let verifiers = CeremonyProofVerifier::new(stack.proof_verifier, &provider);
+    let set = verifiers.setVerifier(github, 1, stub).send().await?;
+    if !set.get_receipt().await?.status() {
+        return Err("CeremonyProofVerifier.setVerifier reverted".into());
+    }
     let relayer = provider.get_accounts().await?[1];
     let file = include_str!("deploy_local.toml")
         .replace("{rpc_url}", &rpc_url)
@@ -77,6 +99,7 @@ async fn main() -> Result<(), Error> {
     std::fs::write(&out, file)?;
     Settings::load(&out, |_| None)?;
     let addresses = serde_json::json!({
+        "registry": stack.wallet_registry,
         "identityRegistry": stack.identities,
         "escrow": stack.escrow,
     });

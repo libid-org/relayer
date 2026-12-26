@@ -100,19 +100,19 @@ async fn an_onboarding_lands_through_the_stack() {
     let wallet = wallet.call().await.unwrap();
     let release = factory.latest().call().await.unwrap().version;
 
-    // Link K as admin, then repay the relayer from the wallet's own ETH.
+    // A login adds K as admin, then the wallet's own ETH repays the relayer.
     let k = PrivateKeySigner::random();
     let key: Bytes = k.address().to_vec().into();
     let admin = Policy {
         admin: true,
         ..Default::default()
     };
-    let link = transaction_data(chain_id, wallet, wallet, &key, &admin);
+    let session = transaction_data(chain_id, wallet, wallet, &key, &admin);
     let operations = vec![
         Operation::bind(wallet),
         Operation {
-            domain: LINK_IDENTITY_DOMAIN,
-            data: link,
+            domain: ADD_SESSION_DOMAIN,
+            data: session,
         },
     ];
     let list = stub_payload(&StubPayload {
@@ -122,13 +122,13 @@ async fn an_onboarding_lands_through_the_stack() {
         transactionData: operations.abi_encode().into(),
     });
     let value = registry.quote(platform, 1).call().await.unwrap();
-    let link = IWebWallet::linkIdentityCall::new((platform, 1, list, admin));
+    let login = IWebWallet::addSessionByLoginCall::new((platform, 1, list, admin));
     let refund = value + U256::from(GAS_BUDGET);
     let calls = [
         Execution {
             target: wallet,
             value,
-            callData: link.abi_encode().into(),
+            callData: login.abi_encode().into(),
         },
         Execution {
             target: relayer,
@@ -196,9 +196,8 @@ async fn an_onboarding_lands_through_the_stack() {
         (&json!("included"), &json!(false)),
         "{status}"
     );
+    // `identity`, not `admin`: the stack's `sessionOf` returns more than these bindings know.
     let wallet = IWebWallet::new(wallet, &chain);
-    assert!(
-        wallet.sessionOf(key).call().await.unwrap().admin,
-        "K is not admin"
-    );
+    let session = wallet.sessionOf(key).call().await.unwrap();
+    assert_ne!(session.identity, B256::ZERO, "K has no session");
 }

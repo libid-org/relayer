@@ -3436,6 +3436,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "libid-contracts"
+version = "0.29.0"
+source = "git+https://github.com/libid-org/libID-contracts?rev=98b0fb303c9d0c5c9ed397c14cf6a0efe7a9c808#98b0fb303c9d0c5c9ed397c14cf6a0efe7a9c808"
+dependencies = [
+ "alloy",
+ "include_dir",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "thiserror 2.0.21",
+ "tower",
+]
+
+[[package]]
 name = "libid-limits"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4236,7 +4250,8 @@ dependencies = [
  "axum",
  "clap",
  "humantime-serde",
- "libid-contracts",
+ "libid-contracts 0.23.0",
+ "libid-contracts 0.29.0",
  "libid-limits",
  "libid-signer",
  "prometheus-client",

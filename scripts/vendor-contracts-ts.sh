@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build @libid/contracts, the TypeScript package of the libid-contracts commit
-# Cargo.toml pins, and link it at ts/vendor/contracts, where ts/package.json
-# depends on it.
+# Cargo.toml pins for the local stack (`stack-contracts`), and link it at
+# ts/vendor/contracts, where ts/package.json depends on it.
 #
 # The build runs in a scratch copy of cargo's checkout: the pinned repo's
 # circuit verifiers, `forge build`, pnpm install, codegen and tsc (forge, jq,
@@ -17,7 +17,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 cargo fetch --quiet
 MANIFEST="$(cargo metadata --format-version 1 |
-    jq -r '.packages[] | select(.name == "libid-contracts") | .manifest_path')"
+    jq -r '(.packages[] | select(.name == "relayer").dependencies[]
+            | select(.rename == "stack-contracts").source) as $pin
+        | .packages[] | select(.source // "" | startswith($pin)) | .manifest_path')"
 CHECKOUT="$(cd "$(dirname "$MANIFEST")/../.." && pwd)"
 PACKAGE="$CHECKOUT/ts/packages/contracts"
 
