@@ -792,6 +792,62 @@ async fn a_lost_send_that_no_longer_runs_is_cancelled_at_once() {
     o.settle(&r, id, |s| matches!(s, Status::Cancelled)).await;
 }
 
+/// What the relayers of all this file's tests log, once one installs it.
+#[derive(Clone, Default)]
+struct Logged(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logged {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(line)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A cancel is logged once, however many ticks it takes to land, with its request's id,
+/// the hash it replaces and why: its window ended, or its send no longer runs.
+#[tokio::test]
+async fn a_cancel_is_logged_once_with_its_reason() {
+    let logged = Logged::default();
+    let writer = logged.clone();
+    let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone());
+    tracing::subscriber::set_global_default(subscriber.finish()).unwrap();
+    for reverts in [false, true] {
+        let o = Onboarding::new(true).await;
+        let r = o.start(&db("cancel-logged")).await.unwrap();
+        o.owner.anvil_set_auto_mine(false).await.unwrap();
+        let id = o.queue(&r).await;
+        r.tick().await.unwrap();
+        let sent = r.status(id).await.unwrap().tx_hashes[0];
+        o.owner.anvil_drop_transaction(sent).await.unwrap();
+        let late = o.now().await + o.config().inclusion_window.as_secs();
+        let (at, why) = match reverts {
+            true => {
+                o.set_code(o.stack.factory, "5f5ffd").await;
+                (late - 1, "Reverted".to_owned())
+            }
+            false => (late, format!("not mined by {late}")),
+        };
+        o.owner.anvil_set_next_block_timestamp(at).await.unwrap();
+        o.owner.evm_mine(None).await.unwrap();
+        for _ in 0..3 {
+            r.tick().await.unwrap();
+        }
+        let text = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+        let this = format!("cancelling {id}");
+        let cancels: Vec<_> = text.lines().filter(|l| l.contains(&this)).collect();
+        let [line] = cancels[..] else {
+            panic!("{cancels:?}")
+        };
+        for part in [format!("sent as {sent}"), why] {
+            assert!(line.contains(&part), "no {part}: {line}");
+        }
+        o.settle(&r, id, |s| matches!(s, Status::Cancelled)).await;
+    }
+}
+
 /// A lost send whose run the node refuses for good, as with no funds, is cancelled at
 /// once, not held as each tick's error until its window ends.
 #[tokio::test]

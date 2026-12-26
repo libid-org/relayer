@@ -150,7 +150,7 @@ On `[http] port`:
 
 | Route                  | Body                     | Answer |
 | ---------------------- | ------------------------ | ------ |
-| `GET /v1/config`       |                          | `200` chain id, relayer (the refund address), factory, registry, supported releases, limits (`maxGasLimit`, `sessionGasLimit`, `repayGasLimit`, `loginGas`, `signInGasLimit`, `maxRootDelaySeconds`, …), `feePercent` |
+| `GET /v1/config`       |                          | `200` chain id, relayer (the refund address), factory, registry, supported releases, limits (`maxGasLimit`, `sessionGasLimit`, `repayGasLimit`, `loginGas`, `maxLogins`, `signInGasLimit`, `maxRootDelaySeconds`, …), `feePercent` |
 | `POST /v1/quote`       | `{wallet, create?, data}` | `200 {relayer, callGas, gasLimit, rootGasLimit, maxFeePerGas, l1FeeBound, minRefund, surcharge, debt, validUntil}` |
 | `POST /v1/relay`       | `{wallet, create?, data, gasLimit}` | `202 {id, status}` |
 | `GET /v1/relay/{id}`   |                          | `200 {status, txHashes, blockNumber?, reverted?, error?, root}` |
@@ -176,7 +176,7 @@ batch's `at`, at most 16 sessions, at most `session_gas_limit` (`/v1/config`'s
 anywhere in it and summed. Each login it carries adds `login_gas`
 (`loginGas`) to that limit, up to `max_gas_limit`: a top-level call to a login
 function of its own wallet or another of the factory's, such as `linkIdentity` or
-`removeSessionsByLogin`. A batch carries at most two logins, else it is
+`removeSessionsByLogin`. A batch carries at most two logins (`maxLogins`), else it is
 `TooManyLogins`, so a new device cannot sign in to a wallet at a threshold of 3
 through the relayer. Anything else is `SignInMissing`, quoted or
 relayed. A below-quorum draft's dummy signature stops its run before the

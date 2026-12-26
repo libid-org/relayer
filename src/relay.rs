@@ -502,9 +502,20 @@ impl<P: Provider> Relayer<P> {
         let from = ticking.since.get(&id).copied().unwrap_or(sent.signed_at);
         let late = self.late(from).min(request.deadline);
         let last = sent.last()?;
-        let over = last.cancel || head.time >= late;
-        if over || !self.resend(&last, request, head, late).await? {
+        let why = if last.cancel || head.time >= late {
+            Some(format!(
+                "not mined by {late}, the chain is at {}",
+                head.time
+            ))
+        } else {
+            let refusal = self.resend(&last, request, head, late).await?;
+            refusal.map(|refusal| format!("it no longer runs: {refusal:?}"))
+        };
+        if let Some(why) = why {
             self.cancel(id, &last, refund.l1_bound, head).await?;
+            if !last.cancel {
+                tracing::warn!("cancelling {id}, sent as {}: {why}", last.hash);
+            }
         }
         unread.map_or(Ok(None), Err)
     }
@@ -902,27 +913,27 @@ impl<P: Provider> Relayer<P> {
         Ok(Some(refusal(e)))
     }
 
-    /// Broadcast the send of `request` again, unless the node has it. False when it no
-    /// longer runs, or the node refuses its run for good.
+    /// Broadcast the send of `request` again, unless the node has it. The refusal when it
+    /// no longer runs, or the node refuses its run for good.
     async fn resend(
         &self,
         a: &Attempt,
         request: &InFlight,
         head: &Head,
         late: u64,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<Refusal>, Error> {
         let refund = &request.refund;
         affordable(&a.raw, refund.for_send, refund.l1_bound)?;
         if self.known(a).await? {
-            return Ok(true);
+            return Ok(None);
         }
         match self.runs(&a.raw, request.deadline, head, late).await {
             Err(Refusal::Node(e)) if !deterministic(&e) => return Err(e.into()),
-            Err(_) => return Ok(false),
+            Err(refusal) => return Ok(Some(refusal)),
             Ok(()) => {}
         }
         self.broadcast(a).await;
-        Ok(true)
+        Ok(None)
     }
 
     /// Broadcast `a`. A refusal is only logged, as the next tick tries again.

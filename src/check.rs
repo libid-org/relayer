@@ -514,7 +514,7 @@ async fn live<P: Provider>(
 }
 
 /// The most logins of a batch: a wallet's threshold of 2 takes two.
-const LOGINS: usize = 2;
+pub(crate) const LOGINS: usize = 2;
 
 /// The wallet functions that take a login.
 const LOGIN_CALLS: [[u8; 4]; 3] = [
