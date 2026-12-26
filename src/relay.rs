@@ -8,7 +8,7 @@
 //!   agree. After a request fails, the next one is checked at a new block.
 //!
 //! What a send cost beyond its refund is charged to its identity, which repays it before
-//! it is sponsored again.
+//! another batch of it is taken.
 
 use std::{
     collections::{

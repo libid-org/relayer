@@ -420,19 +420,23 @@ async fn refusals_carry_their_decoded_names() {
     assert_eq!(quoted, relayed);
     assert_eq!((code, name(&quoted)), (400, "ValueTooHigh"), "{quoted}");
     assert_eq!(quoted["error"]["args"]["max"], max.to_string());
-    let unsponsored = Config {
-        sponsor_onboarding: false,
+    let closed = Config {
+        relay_onboarding: false,
         ..o.config()
     };
-    let l1 = Server::start(&o, unsponsored, &db("unsponsored"), every).await;
+    let l1 = Server::start(&o, closed, &db("closed"), every).await;
     let (code, quoted) = l1.call("/v1/quote", Some(wire(&unclaimed))).await;
     let (_, relayed) = l1.relay(&unclaimed).await;
     assert_eq!(quoted, relayed);
-    assert_eq!(
-        (code, name(&quoted)),
-        (400, "OnboardingUnsponsored"),
-        "{quoted}"
-    );
+    assert_eq!((code, name(&quoted)), (400, "OnboardingClosed"), "{quoted}");
+    let message = quoted["error"]["message"].as_str().unwrap();
+    for part in [
+        "opens no new wallets",
+        "account with ETH",
+        "another network",
+    ] {
+        assert!(message.contains(part), "no {part}: {message}");
+    }
     let newer = Server::start(&o, unsupported, &db("newer"), every).await;
     let (code, release) = newer.relay(&unclaimed).await;
     assert_eq!((code, name(&release)), (400, "UnsupportedRelease"));
@@ -645,9 +649,9 @@ async fn a_loss_is_owed_until_an_onboarding_repays_it() {
 }
 
 /// A repay that does not repay, here an onboarding of an identity with a debt that
-/// reverts, ends the identity's sponsorship, quoted or relayed.
+/// reverts, is the identity's last batch, quoted or relayed.
 #[tokio::test]
-async fn a_failed_repay_ends_the_identitys_sponsorship() {
+async fn a_failed_repay_is_the_identitys_last_batch() {
     let (o, path) = (Onboarding::new(true).await, db("repay-failed"));
     let s = Server::start(&o, o.config(), &path, Duration::from_secs(3600)).await;
     for _ in 0..2 {
@@ -665,7 +669,7 @@ async fn a_failed_repay_ends_the_identitys_sponsorship() {
 /// A failed repay that a reorg re-books as refunded clears `RepayFailed`, and the
 /// ledger's total debt follows its identity's.
 #[tokio::test]
-async fn a_failed_repay_rebooked_as_refunded_is_sponsored_again() {
+async fn a_failed_repay_rebooked_as_refunded_is_forgiven() {
     let (o, path) = (Onboarding::new(true).await, db("repay-rebooked"));
     let s = Server::start(&o, o.config(), &path, Duration::from_secs(3600)).await;
     s.unrefunded(&o, "60006000fd").await;
@@ -907,9 +911,9 @@ impl Server {
 
 /// An identity with a debt signs an onboarding that repays it. A stranger copies the
 /// broadcast batch and lands it first, so the relayer is paid R in that block and its
-/// own send reverts. The identity repaid; its sponsorship does not end.
+/// own send reverts. The identity repaid, and its next batch is taken.
 #[tokio::test]
-async fn a_repay_a_stranger_lands_first_does_not_end_sponsorship() {
+async fn a_repay_a_stranger_lands_first_is_not_a_failed_one() {
     let (o, path) = (Onboarding::new(true).await, db("copied-repay"));
     let s = Server::start(&o, o.config(), &path, Duration::from_secs(3600)).await;
     owe(&path, o.identity(), U256::from(LINK_FEE));

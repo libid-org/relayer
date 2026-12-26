@@ -203,6 +203,7 @@ async fn refuses_before_sending() {
         ("fails at the limit sent by the window's end", o.request_for(&late_starved).await, failed_call),
         ("too large", large.clone(), too_large),
         ("create for another wallet", another, unknown),
+        ("no code and no create", on(o.wallet, good.clone()), unknown),
         ("fake genesisIdentity", impostor, unknown),
         ("EIP-7702 account", on(account, sign_at(U256::ZERO, now, now + o.longest())), unknown),
         ("planted release", on(planted, sign_at(U256::ZERO, now, now + o.longest())), unknown),

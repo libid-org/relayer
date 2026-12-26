@@ -200,7 +200,7 @@ struct Limit {
     session_gas_limit: u64,
     #[serde(default = "repay_gas_limit")]
     repay_gas_limit: u64,
-    sponsor_onboarding: Option<bool>,
+    relay_onboarding: Option<bool>,
     #[serde(default = "login_gas")]
     login_gas: u64,
     #[serde(default = "max_root_delay", with = "humantime_serde")]
@@ -336,7 +336,7 @@ impl Settings {
             loss_hold: limits.loss_hold,
             session_gas_limit: limits.session_gas_limit,
             repay_gas_limit: limits.repay_gas_limit,
-            sponsor_onboarding: limits.sponsor_onboarding.unwrap_or(chain.chain_id != 1),
+            relay_onboarding: limits.relay_onboarding.unwrap_or(chain.chain_id != 1),
             login_gas: limits.login_gas,
             max_root_delay: limits.max_root_delay,
             tick_timeout: state.tick_timeout,

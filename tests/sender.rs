@@ -584,7 +584,7 @@ async fn a_second_instance_or_an_older_schema_is_refused() {
         (short, "inclusion_window"),
         (cheap, "max_cancel_fee_percent"),
         (none, "supported_releases"),
-        (mainnet, "sponsor_onboarding"),
+        (mainnet, "relay_onboarding"),
         (heavy, "session_gas_limit 2000001 is over per_node_gas's"),
         (instant, "block_time is 0"),
     ] {

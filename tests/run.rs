@@ -63,7 +63,7 @@ fn the_example_loads_with_its_overrides() {
     let (node, ip) = (s.config.per_node.to_string(), s.config.per_ip);
     assert_eq!((node.as_str(), ip), ("2000000/3600s,15000000/86400s", None));
     assert_eq!(
-        (s.config.fee_percent, s.config.sponsor_onboarding),
+        (s.config.fee_percent, s.config.relay_onboarding),
         (10, true)
     );
     let on = load(
@@ -74,16 +74,17 @@ fn the_example_loads_with_its_overrides() {
     assert_eq!(ip, "20000000/3600s,100000000/86400s");
     let mainnet = EXAMPLE.replace("chain_id = 84532", "chain_id = 1");
     let loaded = load(&mainnet, &|_| None).unwrap();
-    assert!(!loaded.config.sponsor_onboarding, "onboarding on chain 1");
-    let sponsored = "sponsor_onboarding = true";
-    let e = load(
-        &mainnet.replace("# sponsor_onboarding = false", sponsored),
-        &|_| None,
-    );
-    assert!(e
-        .err()
-        .unwrap()
-        .contains("sponsor_onboarding is true on chain 1"));
+    assert!(!loaded.config.relay_onboarding, "onboarding on chain 1");
+    let set = |text: &str, line| {
+        let text = text.replace("# relay_onboarding = false", line);
+        load(&text, &|_| None).err().unwrap()
+    };
+    let e = set(&mainnet, "relay_onboarding = true");
+    assert!(e.contains("relay_onboarding is true on chain 1"), "{e}");
+    // The setting's former name is refused, naming this one.
+    let e = set(EXAMPLE, "sponsor_onboarding = false");
+    let named = "unknown field `sponsor_onboarding`, expected one of ";
+    assert!(e.contains(named) && e.contains("`relay_onboarding`"), "{e}");
     assert!(s.db.ends_with("relayer.db") && s.db.is_absolute());
     assert_eq!(s.config.max_value, None);
     let waits = load(

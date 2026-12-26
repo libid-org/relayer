@@ -464,7 +464,11 @@ fn described(refusal: &Refusal) -> (C, Value) {
             C::BAD_REQUEST,
             "the batch carries no sign-in and is not signed by few enough live sessions alone",
         ),
-        OnboardingUnsponsored => (C::BAD_REQUEST, "onboarding is not sponsored here"),
+        OnboardingClosed => (
+            C::BAD_REQUEST,
+            "this relayer opens no new wallets on this network: send the first transaction \
+             from an account with ETH, or sign in on another network",
+        ),
         RefundTooLow { .. } => (C::BAD_REQUEST, "sign a refund of at least `required`"),
         GasLimitTooLow { .. } => (C::BAD_REQUEST, "quote again for `required` gas"),
         GasLimitTooHigh { .. } => (C::BAD_REQUEST, "the batch needs over `max` gas"),
@@ -487,7 +491,7 @@ fn described(refusal: &Refusal) -> (C, Value) {
         ),
         RepayFailed => (
             C::FORBIDDEN,
-            "a repay of the identity failed: it is not sponsored",
+            "a repay of the identity failed: its batches are not taken again",
         ),
         WindowFull { .. } => (C::TOO_MANY_REQUESTS, "a gas window is full until `until`"),
         ClientHeld { .. } => (

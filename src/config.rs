@@ -35,10 +35,10 @@ pub const TIP_PERCENTILE: f64 = 75.0;
 /// How long a batch that does not repay holds its client IP, when IP limits are on.
 pub const LOSS_HOLD: Duration = Duration::from_secs(24 * 3600);
 
-/// The sponsored gas of one identity's session batches, per window.
+/// The gas of one identity's session batches, per window.
 pub const PER_NODE_GAS: &str = "2M/1h,15M/24h";
 
-/// The sponsored gas of one client IP's batches, per window, once IP limits are on.
+/// The gas of one client IP's batches, per window, once IP limits are on.
 pub const PER_IP_GAS: &str = "20M/1h,100M/24h";
 
 /// The surcharge, in percent of the quote's `minRefund`, while the ledger's losses
@@ -197,25 +197,26 @@ pub struct Config {
     /// The surcharge, in percent of the price, while the ledger's spent exceeds its
     /// repaid.
     pub fee_percent: u64,
-    /// The sponsored gas of one identity's session batches per window; above it,
+    /// The gas of one identity's session batches per window; above it,
     /// `WindowFull`.
     pub per_node: WindowLimits,
-    /// The sponsored gas of one client IP's batches per window, keyed on the rightmost
+    /// The gas of one client IP's batches per window, keyed on the rightmost
     /// `X-Forwarded-For`; `None` reads no client IP.
     pub per_ip: Option<WindowLimits>,
     /// How long a batch that does not repay holds its client IP for identities that
     /// never repaid one, as `ClientHeld`.
     pub loss_hold: Duration,
-    /// The highest gas limit of a session batch without a login, and what a sign-in may
-    /// take beyond its logins while onboarding is unsponsored.
+    /// The highest gas limit of a session batch without a login, and what any batch may
+    /// take beyond its logins.
     pub session_gas_limit: u64,
     /// The highest gas limit of a repay batch.
     pub repay_gas_limit: u64,
-    /// Whether the first sign-in of a wallet that never had a session is sponsored;
-    /// never on chain 1.
-    pub sponsor_onboarding: bool,
+    /// Whether the first sign-in of a wallet that never had a session is relayed; never
+    /// on chain 1.
+    pub relay_onboarding: bool,
     /// What each login of a batch adds to its highest gas limit, up to `max_gas_limit`:
-    /// as many as its wallet's threshold, and one more.
+    /// as many as its wallet's threshold, and one more. Creating the wallet counts as a
+    /// login.
     pub login_gas: u64,
     /// The longest root delay of a wallet whose queued operation the relayer executes,
     /// as a second step that the batch's refund pays for.
@@ -229,7 +230,7 @@ impl Config {
     /// as anvil mines each send at once; 1 s blocks and L1's base fee rule, M its
     /// growth over the window, cancels up to 10× the base fee, no balance floor, 5
     /// ticks of node errors on a request, receipts up to 10 blocks behind, no value
-    /// cap, the default limits and fee with no IP limits, onboarding sponsored,
+    /// cap, the default limits and fee with no IP limits, onboarding relayed,
     /// [`QUEUE_WAIT`] in the queue, gas limits up to [`MAX_TX_GAS`], and release 1, the
     /// one the contracts' test stack publishes.
     pub fn anvil(chain_id: u64, factory: Address, relayer: Address) -> Self {
@@ -259,7 +260,7 @@ impl Config {
             loss_hold: LOSS_HOLD,
             session_gas_limit: SESSION_GAS_LIMIT,
             repay_gas_limit: REPAY_GAS_LIMIT,
-            sponsor_onboarding: true,
+            relay_onboarding: true,
             login_gas: LOGIN_GAS,
             max_root_delay: MAX_ROOT_DELAY,
             tick_timeout: TICK_TIMEOUT,
@@ -273,7 +274,7 @@ impl Config {
     /// above [`MAX_TX_GAS`], an inclusion window shorter than two blocks, a max cancel
     /// fee below 1.1 × M, a tip percentile outside 50 to 90, an L1 margin under 100%,
     /// no receipt lag, a fixed fee rule with a 0 denominator or elasticity, a gas cap
-    /// that its windows never admit, or onboarding sponsored on chain 1.
+    /// that its windows never admit, or onboarding relayed on chain 1.
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.supported_releases.is_empty() {
             return Err("supported_releases is empty; list a release".into());
@@ -282,8 +283,8 @@ impl Config {
             let k = self.l1_margin;
             return Err(format!("l1_margin_percent {k} is under 100; raise it"));
         }
-        if self.chain_id == 1 && self.sponsor_onboarding {
-            return Err("sponsor_onboarding is true on chain 1; set it false".into());
+        if self.chain_id == 1 && self.relay_onboarding {
+            return Err("relay_onboarding is true on chain 1; set it false".into());
         }
         let (node, ip) = (Some(&self.per_node), self.per_ip.as_ref());
         let caps = [
