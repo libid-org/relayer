@@ -9,7 +9,7 @@
 #   pnpm -C ts install
 set -euo pipefail
 
-LIBID_REV=71499f262f86410fd2eefda46fc3debc294dc381
+LIBID_REV=b871041b742a2f48e1eae5654798e8fc82f1d708
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET="$ROOT/ts/vendor/relayer-client"
