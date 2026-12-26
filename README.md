@@ -341,12 +341,24 @@ docker compose down -v
 
 The API is on `127.0.0.1:8080`, metrics on `:9090`, anvil on `:8545`. The
 `deploy` one-shot (`examples/deploy_local.rs`) deploys the contracts' test
-stack, whose verifier checks no proof, and writes the relayer's file. The
-relayer signs with anvil's dev key #1, a public key: never fund it on a real
-chain. Run `down -v` before starting again: a ledger on a fresh anvil fails
-the nonce check. Anvil mines only on transactions, so a paid row there stays
-until `receipt_lag_blocks` more blocks are mined. Beside `relayer.toml`, the one-shot writes `stack.json`, the
-identity registry's and the escrow's addresses.
+stack, whose verifiers, X's, GitHub's and Telegram's, check no proof, and
+writes the relayer's file. The relayer signs with anvil's dev key #1, a public
+key: never fund it on a real chain. Run `down -v` before starting again: a
+ledger on a fresh anvil fails the nonce check. Anvil mines only on
+transactions, so a paid row there stays until `receipt_lag_blocks` more blocks
+are mined. Beside `relayer.toml`, the one-shot writes `stack.json`, the
+addresses a page passes the client: the wallet registry's, the identity
+registry's and the escrow's.
+
+## Client
+
+`@libid/relayer-client`, in the libID monorepo (`ts/packages/relayer-client`),
+connects a user through the API with one login: it makes their wallet or adds a
+key to it, links their handle, claims what the escrow holds for it, swaps a
+token when the claimed ETH falls short, and repays the relayer, in one relayed
+transaction. It also relays a limited session's batches, repaid by its refund
+leaf. [`ts/`](ts/README.md) holds its e2e tests against this repo's compose
+stack.
 
 ## Operate
 
@@ -448,19 +460,31 @@ before requests in flight finish.
 The contract bindings come from the `libid-contracts` crate, a git dependency
 pinned to a commit of [libID-contracts](https://github.com/libid-org/libID-contracts)
 in `Cargo.toml`. The crate embeds forge artifacts that its repo does not
-commit, so vendor them into cargo's checkout once per pin, before any other
+commit, so vendor them into cargo's checkouts once per pin, before any other
 cargo command:
 
 ```sh
 scripts/vendor-contracts.sh          # builds them there: needs forge, jq, curl
 scripts/vendor-contracts.sh <clone>  # or copies them from a libID-contracts
-                                     # clone at the pinned commit that ran
+                                     # clone at a pinned commit that ran
                                      # its scripts/vendor-artifacts.sh
 ```
 
-Moving the pin: change `rev` in `[workspace.dependencies]` of
-`Cargo.toml`, then run the script again. The Docker build runs the script
-itself.
+Moving a pin: change its `rev` in `Cargo.toml`, then run the script again. The
+Docker build runs the script itself.
+
+Three pins name commits, not releases. Each moves when the web wallet contracts
+are released:
+
+| Pin | Used by | At the release |
+| --- | ------- | -------------- |
+| `libid-contracts` in `[workspace.dependencies]` | the relayer and its tests | moves to the released contracts, with the relayer's own changes for them |
+| `stack-contracts` in `[dev-dependencies]` | the local stack, and `@libid/contracts` in `ts/` | goes: the stack uses the pin above again |
+| `LIBID_REV` in `scripts/vendor-relayer-client.sh` | the client that `ts/` tests | moves to libID's main, or gives way to the published package |
+
+The stack's contracts are ahead of the relayer's because the client needs them:
+a login adds a session, and a link carries no key. The relayer runs unchanged on
+them for the client's batches; it does not count a link on them as a login.
 
 ## Test
 
@@ -475,4 +499,8 @@ it fails.
 
 CI (`.github/workflows/ci.yml`) runs the vendor script, then formatting,
 clippy and the tests, on the Foundry and Rust versions it pins; its `e2e` job
-runs the e2e test against the compose stack.
+runs the client's unit tests at the pinned libID commit, then the Rust and the
+client's e2e tests against the compose stack; its `swap-fork` job runs the
+client's swap routes on a fork of Base's live head (`pnpm -C ts test:fork`), the
+only job given `BASE_RPC_URL`, and is not meant to be required. CI fetches every
+pin from GitHub, so it fails while a pinned commit is not pushed there.

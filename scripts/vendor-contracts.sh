@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Vendor the artifacts the pinned libid-contracts crate embeds.
+# Vendor the artifacts the pinned libid-contracts crates embed.
 #
-# The crate is a git dependency pinned in Cargo.toml. Its artifacts/,
-# artifacts-testing/ and abi/ are gitignored in that repo, so cargo's checkout
-# lacks them and the crate does not compile. This script finds the checkout
-# with `cargo metadata` and fills them:
+# Cargo.toml pins the crate twice, for the relayer and for the local stack. Its
+# artifacts/, artifacts-testing/ and abi/ are gitignored in that repo, so cargo's
+# checkouts lack them and the crates do not compile. This script finds the
+# checkouts with `cargo metadata` and fills them:
 #
-#   scripts/vendor-contracts.sh           # runs the pinned repo's own vendor
+#   scripts/vendor-contracts.sh           # runs each pinned commit's own vendor
 #                                         # scripts there (forge, jq, curl)
-#   scripts/vendor-contracts.sh <tree>    # copies them from <tree>, a
-#                                         # libid-contracts clone at the pinned
-#                                         # commit that already ran them
+#   scripts/vendor-contracts.sh <tree>    # copies one pin's from <tree>, a
+#                                         # libid-contracts clone at that commit
+#                                         # that already ran them
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,27 +20,36 @@ if [[ $# -eq 1 ]]; then
 fi
 cd "$ROOT"
 cargo fetch --locked --quiet
-MANIFEST="$(cargo metadata --locked --format-version 1 |
+MANIFESTS="$(cargo metadata --locked --format-version 1 |
     jq -r '.packages[] | select(.name == "libid-contracts") | .manifest_path')"
-CRATE="$(dirname "$MANIFEST")"
-CHECKOUT="$(cd "$CRATE/../.." && pwd)"
-REV="$(git -C "$CHECKOUT" rev-parse HEAD)"
 
-if [[ $# -eq 0 ]]; then
-    "$CHECKOUT/scripts/vendor-circuit-verifiers.sh"
-    "$CHECKOUT/scripts/vendor-artifacts.sh"
+if [[ $# -gt 1 ]]; then
+    echo "usage: $0 [libid-contracts tree at a pinned commit]" >&2
+    exit 2
 elif [[ $# -eq 1 ]]; then
     FROM="$(git -C "$1" rev-parse HEAD)"
-    [[ "$FROM" == "$REV" ]] || { echo "$1 is at $FROM, the pin is $REV" >&2; exit 1; }
     for dir in artifacts artifacts-testing abi; do
         [[ -d "$1/rust/contracts/$dir" ]] || { echo "no rust/contracts/$dir in $1; run its scripts/vendor-artifacts.sh" >&2; exit 1; }
     done
-    for dir in artifacts artifacts-testing abi; do
-        rm -rf "${CRATE:?}/$dir"
-        cp -R "$1/rust/contracts/$dir" "$CRATE/$dir"
-    done
-else
-    echo "usage: $0 [libid-contracts tree at $REV]" >&2
-    exit 2
 fi
-echo "==> vendored libid-contracts $REV artifacts into $CRATE"
+
+VENDORED=
+for MANIFEST in $MANIFESTS; do
+    CRATE="$(dirname "$MANIFEST")"
+    CHECKOUT="$(cd "$CRATE/../.." && pwd)"
+    REV="$(git -C "$CHECKOUT" rev-parse HEAD)"
+    if [[ $# -eq 0 ]]; then
+        "$CHECKOUT/scripts/vendor-circuit-verifiers.sh"
+        "$CHECKOUT/scripts/vendor-artifacts.sh"
+    elif [[ "$FROM" == "$REV" ]]; then
+        for dir in artifacts artifacts-testing abi; do
+            rm -rf "${CRATE:?}/$dir"
+            cp -R "$1/rust/contracts/$dir" "$CRATE/$dir"
+        done
+    else
+        continue
+    fi
+    VENDORED=1
+    echo "==> vendored libid-contracts $REV artifacts into $CRATE"
+done
+[[ -n "$VENDORED" ]] || { echo "$1 is at $FROM, which Cargo.toml does not pin" >&2; exit 1; }
