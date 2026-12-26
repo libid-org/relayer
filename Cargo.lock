@@ -3438,7 +3438,7 @@ dependencies = [
 [[package]]
 name = "libid-contracts"
 version = "0.29.0"
-source = "git+https://github.com/libid-org/libID-contracts?rev=1eb0b4f92070fa44b4f3d8645fc5703e8db55305#1eb0b4f92070fa44b4f3d8645fc5703e8db55305"
+source = "git+https://github.com/libid-org/libID-contracts?rev=8ba6b74cbc491225d3d7b07cd6ac67d3c2edaec7#8ba6b74cbc491225d3d7b07cd6ac67d3c2edaec7"
 dependencies = [
  "alloy",
  "include_dir",
