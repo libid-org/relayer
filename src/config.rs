@@ -51,8 +51,8 @@ pub const FEE_PERCENT: u64 = 10;
 pub const SESSION_GAS_LIMIT: u64 = 1_000_000;
 
 /// What each login of a batch may take over `session_gas_limit`: one on a real GitHub
-/// proof, the dearest, adds 1.79M to a quote on anvil.
-pub const LOGIN_GAS: u64 = 1_800_000;
+/// proof, the dearest, adds 1.79M to a quote on anvil, and 45k more with a passkey.
+pub const LOGIN_GAS: u64 = 2_000_000;
 
 /// The longest root delay whose operation the relayer executes itself.
 pub const MAX_ROOT_DELAY: Duration = Duration::from_secs(10);
@@ -214,7 +214,8 @@ pub struct Config {
     /// Whether the first sign-in of a wallet that never had a session is sponsored;
     /// never on chain 1.
     pub sponsor_onboarding: bool,
-    /// What each login of a batch adds to its highest gas limit, up to `max_gas_limit`.
+    /// What each login of a batch adds to its highest gas limit, up to `max_gas_limit`:
+    /// as many as its wallet's threshold, and one more.
     pub login_gas: u64,
     /// The longest root delay of a wallet whose queued operation the relayer executes,
     /// as a second step that the batch's refund pays for.

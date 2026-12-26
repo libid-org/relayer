@@ -33,7 +33,7 @@ request_timeout = "30s"
 concurrency_limit = 64
 
 [limits]
-max_gas_limit = 8000000
+max_gas_limit = 11000000
 supported_releases = [{release}]
 node_error_ticks = 5
 receipt_lag_blocks = 10

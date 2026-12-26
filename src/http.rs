@@ -93,7 +93,6 @@ use crate::{
         Kind,
         Refusal,
         Request,
-        LOGINS,
     },
     gas,
     quote::Draft,
@@ -292,7 +291,6 @@ async fn config<P: Provider + 'static>(State(s): S<P>) -> Answer {
         "sessionGasLimit": c.session_gas_limit,
         "repayGasLimit": c.repay_gas_limit,
         "loginGas": c.login_gas,
-        "maxLogins": LOGINS,
         "signInGasLimit": Kind::SignIn(1).max_gas(c),
         "maxTransactionBytes": gas::MAX_TX_BYTES,
         "maxValue": c.max_value.map(|v| v.to_string()),
@@ -472,7 +470,6 @@ fn described(refusal: &Refusal) -> (C, Value) {
         RefundTooLow { .. } => (C::BAD_REQUEST, "sign a refund of at least `required`"),
         GasLimitTooLow { .. } => (C::BAD_REQUEST, "quote again for `required` gas"),
         GasLimitTooHigh { .. } => (C::BAD_REQUEST, "the batch needs over `max` gas"),
-        TooManyLogins { .. } => (C::BAD_REQUEST, "the batch carries over `max` logins"),
         TooLarge { .. } => (C::BAD_REQUEST, "the transaction is over `max` bytes"),
         ValueTooHigh { .. } => (C::BAD_REQUEST, "the batch's value is over `max` wei"),
         UnknownWallet => (C::BAD_REQUEST, "the contracts do not vouch for the wallet"),
@@ -516,10 +513,9 @@ fn described(refusal: &Refusal) -> (C, Value) {
             json!({"balance": wei(balance), "required": wei(required)})
         }
         GasLimitTooLow { required } => json!({ "required": required }),
-        GasLimitTooHigh { max }
-        | TooManyLogins { max }
-        | TooLarge { max }
-        | DeadlineTooFar { max } => json!({ "max": max }),
+        GasLimitTooHigh { max } | TooLarge { max } | DeadlineTooFar { max } => {
+            json!({ "max": max })
+        }
         ValueTooHigh { max } => json!({ "max": wei(max) }),
         DebtOwed { debt } => json!({ "debt": wei(debt) }),
         UnsupportedRelease { version } => json!({ "version": version }),

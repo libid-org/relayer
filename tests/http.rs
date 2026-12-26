@@ -451,7 +451,6 @@ async fn refusals_carry_their_decoded_names() {
     let (_, unsponsored) = l1.call("/v1/config", None).await;
     let (session, login) = (o.config().session_gas_limit, o.config().login_gas);
     assert_eq!(unsponsored["loginGas"], login);
-    assert_eq!(unsponsored["maxLogins"], 2);
     assert_eq!(unsponsored["signInGasLimit"], session + login);
     let mut over = wire(&unclaimed);
     over["gasLimit"] = (max + 1).into();

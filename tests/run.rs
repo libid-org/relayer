@@ -99,6 +99,7 @@ fn the_example_loads_with_its_overrides() {
         "per_node_gas = \"2M/1h,15M/24h\"",
         "session_gas_limit = 1000000",
         "repay_gas_limit = 300000",
+        "login_gas = 2000000",
         "loss_hold = \"24h\"",
     ];
     let unset = defaults.iter().fold(EXAMPLE.to_string(), |text, line| {
@@ -129,6 +130,24 @@ fn the_example_loads_with_its_overrides() {
     assert!(e.ends_with("name the same chain"), "{e}");
 }
 
+/// Both shipped configurations have room for a sign-in at a threshold of 4, one login a
+/// platform, and a link beside it.
+#[test]
+fn the_shipped_limits_hold_a_sign_in_at_every_threshold() {
+    use relayer::config::{
+        LOGIN_GAS,
+        SESSION_GAS_LIMIT,
+    };
+    let local = include_str!("../examples/deploy_local.toml");
+    for text in [EXAMPLE, local] {
+        let most = text
+            .lines()
+            .find_map(|l| l.strip_prefix("max_gas_limit = "));
+        let most: u64 = most.unwrap().parse().unwrap();
+        assert!(most >= SESSION_GAS_LIMIT + 5 * LOGIN_GAS, "{most}");
+    }
+}
+
 /// Each setting the relayer cannot run with is refused, naming it.
 #[test]
 fn settings_it_cannot_run_with_are_refused() {
@@ -153,19 +172,19 @@ fn settings_it_cannot_run_with_are_refused() {
         ("inclusion_window = \"10s\"", "inclusion_window = \"10500ms\"", "", "inclusion_window 10.5s is not whole seconds"),
         ("# signer = \"alias/libid-relayer\"", "signer = \"\"", "", "[key] signer is empty"),
         ("tip_percentile = 75.0", "tip_percentile = 90.0", "", ""),
-        ("max_gas_limit = 8000000", "max_gas_limit = 16777217", "", "max_gas_limit"),
-        ("max_gas_limit = 8000000", "max_gas_limit = 16777216", "", ""),
+        ("max_gas_limit = 11000000", "max_gas_limit = 16777217", "", "max_gas_limit"),
+        ("max_gas_limit = 11000000", "max_gas_limit = 16777216", "", ""),
         ("l1_margin_percent = 130", "l1_margin_percent = 99", "", "l1_margin"),
         ("receipt_lag_blocks = 50", "receipt_lag_blocks = 0", "", "receipt_lag_blocks"),
         ("fee_params = \"header\"", "fee_params = { fixed = { denominator = 0, elasticity = 2, min_base_fee = 0 } }", "", "fixed denominator 0"),
         ("session_gas_limit = 1000000", "session_gas_limit = 2000001", "", "session_gas_limit 2000001 is over per_node_gas's"),
         ("repay_gas_limit = 300000", "repay_gas_limit = 2000001", "", "repay_gas_limit 2000001 is over per_node_gas's"),
-        ("max_gas_limit = 8000000", "max_gas_limit = 900000", "", "session_gas_limit 1000000 is over max_gas_limit"),
-        ("# per_ip = true\n# per_ip_gas = \"20M/1h,100M/24h\"", "per_ip = true\nper_ip_gas = \"5M/1h\"", "", "max_gas_limit 8000000 is over per_ip_gas's"),
+        ("max_gas_limit = 11000000", "max_gas_limit = 900000", "", "session_gas_limit 1000000 is over max_gas_limit"),
+        ("# per_ip = true\n# per_ip_gas = \"20M/1h,100M/24h\"", "per_ip = true\nper_ip_gas = \"5M/1h\"", "", "max_gas_limit 11000000 is over per_ip_gas's"),
         ("session_gas_limit = 1000000", "session_gas_limit = 0", "", "session_gas_limit is 0"),
         ("repay_gas_limit = 300000", "repay_gas_limit = 0", "", "repay_gas_limit is 0"),
-        ("login_gas = 1800000", "login_gas = 0", "", "login_gas is 0"),
-        ("login_gas = 1800000", "login_gas = 8000001", "", ""),
+        ("login_gas = 2000000", "login_gas = 0", "", "login_gas is 0"),
+        ("login_gas = 2000000", "login_gas = 11000001", "", ""),
         ("max_root_delay = \"10s\"", "max_root_delay = \"1500ms\"", "", "max_root_delay 1.5s is not whole seconds"),
         ("per_node_gas = \"2M/1h,15M/24h\"", "per_node_gas = \"2M\"", "", "<limit>/<window>"),
         ("# per_ip_gas", "per_ip_gas", "", "per_ip is off"),

@@ -78,10 +78,10 @@ pub type Identity = (B256, B256);
 /// What the relayer pays for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// A batch that signs its wallet in, with this many [`logins`].
+    /// A batch that signs its wallet in, with room for this many [`logins`].
     SignIn(u64),
-    /// A batch of an existing wallet signed only by sessions live at its `at`, with this
-    /// many [`logins`].
+    /// A batch of an existing wallet signed only by sessions live at its `at`, with room
+    /// for this many [`logins`].
     Session(u64),
     /// A session batch of refund calls only.
     Repay,
@@ -221,11 +221,6 @@ pub enum Refusal {
         /// The highest gas limit relayed.
         max: u64,
     },
-    /// The batch carries more logins than the relayer makes room for.
-    TooManyLogins {
-        /// The most logins of a batch.
-        max: u64,
-    },
     /// The signed transaction would be over the bytes a node's pool accepts.
     TooLarge {
         /// The most bytes of a signed transaction.
@@ -305,7 +300,6 @@ impl Refusal {
             Self::RefundTooLow { .. } => "RefundTooLow",
             Self::GasLimitTooLow { .. } => "GasLimitTooLow",
             Self::GasLimitTooHigh { .. } => "GasLimitTooHigh",
-            Self::TooManyLogins { .. } => "TooManyLogins",
             Self::TooLarge { .. } => "TooLarge",
             Self::ValueTooHigh { .. } => "ValueTooHigh",
             Self::UnknownWallet => "UnknownWallet",
@@ -465,7 +459,7 @@ pub(crate) async fn kind<P: Provider>(
     ),
 ) -> Result<Kind, Refusal> {
     let new = provider.get_code_at(wallet).await.map_err(node)?.is_empty();
-    let logins = logins(provider, config, wallet, executions).await?;
+    let logins = logins(provider, config, (wallet, new), executions).await?;
     match signed_in(provider, wallet, new, executions).await {
         Ok(()) if config.sponsor_onboarding => Ok(Kind::SignIn(logins)),
         Ok(()) => match had_session(provider, wallet, new).await? {
@@ -513,9 +507,6 @@ async fn live<P: Provider>(
     Ok(true)
 }
 
-/// The most logins of a batch: a wallet's threshold of 2 takes two.
-pub(crate) const LOGINS: usize = 2;
-
 /// The wallet functions that take a login.
 const LOGIN_CALLS: [[u8; 4]; 3] = [
     IWebWallet::addSessionByLoginCall::SELECTOR,
@@ -523,28 +514,37 @@ const LOGIN_CALLS: [[u8; 4]; 3] = [
     IWebWallet::removeSessionsByLoginCall::SELECTOR,
 ];
 
-/// How many logins the batch carries: its top-level calls of a login function, on its
-/// own wallet or another of the factory's. Each takes a fresh proof, which the wallet
-/// registry spends. `TooManyLogins` above [`LOGINS`].
+/// How many of the batch's logins have room: its top-level calls of a login function, on
+/// its own wallet or another of the factory's, up to its wallet's threshold on chain, 1
+/// for a `new` one, and one more, a link or a removal beside a sign-in. Each takes a
+/// fresh proof, which the wallet registry spends.
 async fn logins<P: Provider>(
     provider: &P,
     config: &Config,
-    wallet: Address,
+    (wallet, new): (Address, bool),
     executions: &[Execution],
 ) -> Result<u64, Refusal> {
     let takes = |e: &&Execution| LOGIN_CALLS.iter().any(|s| e.callData.starts_with(s));
+    let mut calls = executions.iter().filter(takes).peekable();
+    if calls.peek().is_none() {
+        return Ok(0);
+    }
+    let threshold = match new {
+        true => 1,
+        false => {
+            let wallet = IWebWallet::new(wallet, provider);
+            wallet.threshold().call().await.map_err(node)?
+        }
+    };
     let mut logins = 0;
-    for e in executions.iter().filter(takes).take(LOGINS + 1) {
+    for e in calls.take(usize::from(threshold) + 1) {
         let counts = calls_own(e, wallet) || {
             let target = check_target(provider, config.factory, e.target);
             matches!(target.await.map_err(node)?, Some(Target::FactoryWallet(_)))
         };
         logins += u64::from(counts);
     }
-    let max = LOGINS as u64;
-    (logins <= max)
-        .then_some(logins)
-        .ok_or(Refusal::TooManyLogins { max })
+    Ok(logins)
 }
 
 /// Whether `e`, a top-level call of `wallet`'s batch, calls `wallet` itself.

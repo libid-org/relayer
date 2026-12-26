@@ -603,6 +603,11 @@ impl Onboarding {
     /// A login of the identity in the wallet's own batch, adding `key`'s session; `n`
     /// sets its proof apart.
     fn login(&self, key: &Bytes, n: u8) -> Execution {
+        self.login_of((self.stack.platform, self.version), key, n)
+    }
+
+    /// [`Self::login`] of the account that `platform`'s verifier `version` proves.
+    fn login_of(&self, (platform, version): (B256, u16), key: &Bytes, n: u8) -> Execution {
         let wallet = self.wallet;
         let list = stub_payload(&StubPayload {
             ceremonyVersion: 1,
@@ -610,7 +615,7 @@ impl Onboarding {
             authorizationNonce: B256::repeat_byte(n),
             transactionData: transaction_data(self.chain_id, wallet, wallet, key, &admin()),
         });
-        let login = (self.stack.platform, self.version, list, admin());
+        let login = (platform, version, list, admin());
         let login = IWebWallet::addSessionByLoginCall::new(login);
         call(wallet, self.value, login.abi_encode())
     }
