@@ -15,8 +15,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-cargo fetch --quiet
-MANIFEST="$(cargo metadata --format-version 1 |
+cargo fetch --locked --quiet
+MANIFEST="$(cargo metadata --locked --format-version 1 |
     jq -r '(.packages[] | select(.name == "relayer").dependencies[]
             | select(.rename == "stack-contracts").source) as $pin
         | .packages[] | select(.source // "" | startswith($pin)) | .manifest_path')"
