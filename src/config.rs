@@ -150,7 +150,9 @@ pub struct Config {
     /// `WalletFactory`, the create path's target and the voucher of its wallets.
     pub factory: Address,
     /// The release versions a target may run: the ones whose AUTHORIZED data layout
-    /// the relayer decodes.
+    /// the relayer decodes. Before one that lets a call of a batch fail is supported,
+    /// `Relayer::charge` must allow `reserved` only to a batch whose second step landed
+    /// by the batch's own block.
     pub supported_releases: Vec<u64>,
     /// The highest gas limit a request may be priced for; above it, `GasLimitTooHigh`.
     pub max_gas_limit: u64,
