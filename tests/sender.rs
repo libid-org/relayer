@@ -197,6 +197,8 @@ const AGED: u8 = 20;
 const AGES: u64 = 20;
 /// Mines a block [`AGES`] later before it answers the next receipt.
 const ARRIVES: u8 = 21;
+/// Fails `eth_getTransactionByHash` with a node error.
+const UNSEEN: u8 = 22;
 
 const SLOWLY: Duration = Duration::from_secs(1);
 
@@ -270,10 +272,14 @@ impl Provider for Racing {
         &self,
         hash: B256,
     ) -> alloy::providers::ProviderCall<(B256,), Option<Transaction>> {
-        if self.1.load(Ordering::Relaxed) == LOST {
-            return alloy::providers::ProviderCall::ready(Ok(None));
+        match self.1.load(Ordering::Relaxed) {
+            LOST => alloy::providers::ProviderCall::ready(Ok(None)),
+            UNSEEN => {
+                let down = alloy::transports::TransportErrorKind::custom_str("down");
+                alloy::providers::ProviderCall::ready(Err(down))
+            }
+            _ => self.0.get_transaction_by_hash(hash),
         }
-        self.0.get_transaction_by_hash(hash)
     }
 
     fn get_transaction_count(
@@ -578,7 +584,7 @@ async fn a_second_instance_or_an_older_schema_is_refused() {
         (short, "inclusion_window"),
         (cheap, "max_cancel_fee_percent"),
         (none, "supported_releases"),
-        (mainnet, "sponsor_onboarding"),
+        (mainnet, "relay_onboarding"),
         (heavy, "session_gas_limit 2000001 is over per_node_gas's"),
         (instant, "block_time is 0"),
     ] {
@@ -809,17 +815,18 @@ impl std::io::Write for Logged {
     }
 }
 
-/// A cancel is logged once, however many ticks it takes to land, with its request's id,
-/// the hash it replaces and why: its window ended, or its send no longer runs.
+/// A cancel is logged once, however many ticks it takes to land and though it is signed
+/// again at a higher fee, with its request's id, the hash it replaces and why: its window
+/// ended, or its send no longer runs. So is one whose tick failed once it was stored.
 #[tokio::test]
 async fn a_cancel_is_logged_once_with_its_reason() {
     let logged = Logged::default();
     let writer = logged.clone();
     let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone());
     tracing::subscriber::set_global_default(subscriber.finish()).unwrap();
-    for reverts in [false, true] {
+    for (reverts, unseen) in [(false, false), (true, false), (false, true)] {
         let o = Onboarding::new(true).await;
-        let r = o.start(&db("cancel-logged")).await.unwrap();
+        let (r, mode) = o.armable(&db("cancel-logged")).await;
         o.owner.anvil_set_auto_mine(false).await.unwrap();
         let id = o.queue(&r).await;
         r.tick().await.unwrap();
@@ -835,9 +842,20 @@ async fn a_cancel_is_logged_once_with_its_reason() {
         };
         o.owner.anvil_set_next_block_timestamp(at).await.unwrap();
         o.owner.evm_mine(None).await.unwrap();
-        for _ in 0..3 {
+        if unseen {
+            mode.store(UNSEEN, Ordering::Relaxed);
+            r.tick().await.expect_err("the cancel was looked up");
+            assert_eq!(r.status(id).await.unwrap().tx_hashes.len(), 2, "not stored");
+            mode.store(0, Ordering::Relaxed);
+        }
+        r.tick().await.unwrap();
+        let cancel = o.tx(r.status(id).await.unwrap().tx_hashes[1]).await;
+        o.base_fee(cancel.inner.max_fee_per_gas() + 1).await;
+        o.owner.evm_mine(None).await.unwrap();
+        for _ in 0..2 {
             r.tick().await.unwrap();
         }
+        assert_eq!(r.status(id).await.unwrap().tx_hashes.len(), 3, "not again");
         let text = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
         let this = format!("cancelling {id}");
         let cancels: Vec<_> = text.lines().filter(|l| l.contains(&this)).collect();

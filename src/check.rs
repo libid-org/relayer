@@ -75,10 +75,11 @@ const DEADLINE_SLACK: u32 = 2;
 /// A wallet's genesis identity, `(platformId, idNode)`: what a loss is charged to.
 pub type Identity = (B256, B256);
 
-/// What the relayer pays for.
+/// What the relayer sends, its refund repaying the gas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// A batch that signs its wallet in, with room for this many [`logins`].
+    /// A batch that signs its wallet in, with room for this many [`logins`], one more
+    /// when it creates the wallet.
     SignIn(u64),
     /// A batch of an existing wallet signed only by sessions live at its `at`, with room
     /// for this many [`logins`].
@@ -102,7 +103,6 @@ impl Kind {
     /// The highest gas limit of its kind.
     pub(crate) fn max_gas(self, config: &Config) -> u64 {
         match self {
-            Self::SignIn(_) if config.sponsor_onboarding => config.max_gas_limit,
             Self::SignIn(logins) | Self::Session(logins) => config
                 .login_gas
                 .saturating_mul(logins)
@@ -119,7 +119,7 @@ impl Kind {
 pub struct Terms {
     /// The identity's losses not yet repaid.
     pub debt: U256,
-    /// A repay batch of the identity failed: it is not sponsored again.
+    /// A repay batch of the identity failed: no batch of it is taken again.
     pub repay_failed: bool,
     /// The ledger's spent is above its repaid.
     pub surcharging: bool,
@@ -178,7 +178,7 @@ pub struct Checked {
     pub(crate) l1_fee_bound: U256,
     /// The wallet's genesis identity.
     pub(crate) identity: Identity,
-    /// What the relayer pays for.
+    /// What the relayer sends.
     pub(crate) kind: Kind,
     /// The identity's debt the refund repays.
     pub(crate) owed: U256,
@@ -200,8 +200,8 @@ pub enum Refusal {
     /// existing wallet signed only by sessions live at its `at`, at most
     /// [`SESSIONS`] of them.
     SignInMissing,
-    /// The batch creates its wallet on a chain that sponsors no onboarding.
-    OnboardingUnsponsored,
+    /// The wallet never had a session, and the relayer opens no new ones on this chain.
+    OnboardingClosed,
     /// `R - value` does not cover the gas and L1 fee bound, with the identity's debt
     /// and the surcharge.
     RefundTooLow {
@@ -271,9 +271,9 @@ pub enum Refusal {
         /// The identity's debt, in wei.
         debt: U256,
     },
-    /// A repay batch of the identity failed: it is not sponsored again.
+    /// A repay batch of the identity failed: no batch of it is taken again.
     RepayFailed,
-    /// A window of the identity's or the client's sponsored gas is full.
+    /// A window of the identity's or the client's gas is full.
     WindowFull {
         /// When the window ends, in unix seconds.
         until: u64,
@@ -296,7 +296,7 @@ impl Refusal {
             Self::NoncanonicalData => "NoncanonicalData",
             Self::RefundMissing => "RefundMissing",
             Self::SignInMissing => "SignInMissing",
-            Self::OnboardingUnsponsored => "OnboardingUnsponsored",
+            Self::OnboardingClosed => "OnboardingClosed",
             Self::RefundTooLow { .. } => "RefundTooLow",
             Self::GasLimitTooLow { .. } => "GasLimitTooLow",
             Self::GasLimitTooHigh { .. } => "GasLimitTooHigh",
@@ -444,10 +444,11 @@ fn refund(executions: &[Execution], relayer: Address) -> Option<U256> {
     refunds(executions, relayer).reduce(U256::saturating_add)
 }
 
-/// What the relayer pays for: a batch that signs its wallet in, unless the wallet never
-/// had a session where onboarding is unsponsored; else a batch of an existing wallet whose
-/// every signature is by a session live at its `at`, a repay batch when its calls are
-/// all refunds; else `SignInMissing`.
+/// What the relayer sends: a batch that signs its wallet in, unless the wallet never had a
+/// session where onboarding is closed; else a batch of an existing wallet whose every
+/// signature is by a session live at its `at`, a repay batch when its calls are all
+/// refunds; else `SignInMissing`. A sign-in creates a wallet with no code: [`target`]
+/// refuses one without `create`.
 pub(crate) async fn kind<P: Provider>(
     provider: &P,
     config: &Config,
@@ -461,11 +462,13 @@ pub(crate) async fn kind<P: Provider>(
     let new = provider.get_code_at(wallet).await.map_err(node)?.is_empty();
     let logins = logins(provider, config, (wallet, new), executions).await?;
     match signed_in(provider, wallet, new, executions).await {
-        Ok(()) if config.sponsor_onboarding => Ok(Kind::SignIn(logins)),
-        Ok(()) => match had_session(provider, wallet, new).await? {
-            true => Ok(Kind::SignIn(logins)),
-            false => Err(Refusal::OnboardingUnsponsored),
-        },
+        Ok(()) => {
+            let open = config.relay_onboarding;
+            match open || had_session(provider, wallet, new).await? {
+                true => Ok(Kind::SignIn(logins + u64::from(new))),
+                false => Err(Refusal::OnboardingClosed),
+            }
+        }
         Err(Refusal::SignInMissing) if !new => {
             let at = message.at.to::<u64>();
             if !live(provider, wallet, authorization, at).await? {
@@ -665,16 +668,22 @@ fn relay_limit(
     Ok(required)
 }
 
-/// The most calls a batch may have for its cuts to be run.
-const PREFIXES: usize = 8;
+/// The most calls a batch may have for its cuts to be run: two over a client's longest
+/// sign-in at a threshold of 4, its logins, a session, a bind, four claims, an approval,
+/// a swap and the refund.
+const PREFIXES: usize = 15;
+
+/// The most cuts one request runs. A node runs them on one block's gas and its own cap,
+/// 50M by default on reth: four of the longest sign-in, with a link, use at most 32M.
+const CUTS: usize = 4;
 
 /// A cut of a batch: the gas it used, and its EIP-7623 calldata floor.
 pub(crate) type Cut = (u64, u64);
 
 /// Each cut of `message`'s batch, its first `k` calls with their floors for `k` from 0
-/// to all, run in one block at `time` to its signatures, which sign only the whole
-/// batch. `None` with over [`PREFIXES`] calls, or a cut that does not run to them; a
-/// node error as `Node`.
+/// to all, run [`CUTS`] a request, in a block at `time`, to its signatures, which sign
+/// only the whole batch. `None` with over [`PREFIXES`] calls, or a cut that does not run
+/// to them; a node error as `Node`.
 pub(crate) async fn cuts<P: Provider>(
     provider: &P,
     config: &Config,
@@ -701,7 +710,10 @@ pub(crate) async fn cuts<P: Provider>(
     };
     let input = |c: &TransactionRequest| c.input().map(|i| gas::floor(i));
     let floors: Vec<_> = cuts.iter().map(|c| input(c).unwrap_or_default()).collect();
-    let runs = gas::simulate_all(provider, cuts, time).await?;
+    let mut runs = vec![];
+    for cuts in cuts.chunks(CUTS) {
+        runs.extend(gas::simulate_all(provider, cuts.to_vec(), time).await?);
+    }
     let unsigned = IWebWallet::ExecutionNotSigned::SELECTOR;
     let ran = |r: &SimCallResult| r.status || r.return_data[..] == unsigned;
     if runs.len() != executions.len() + 1 || !runs.iter().all(ran) {

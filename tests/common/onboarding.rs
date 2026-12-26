@@ -130,6 +130,8 @@ struct Onboarding {
     list: Bytes,
     /// `WalletRegistry.quote(X, 2)`: the link fee, which the batch's `value` fronts.
     value: U256,
+    /// [`Config::login_gas`], raised for a batch heavier than any real sign-in.
+    login_gas: u64,
 }
 
 impl Onboarding {
@@ -194,6 +196,7 @@ impl Onboarding {
             salt: U256::ZERO,
         };
         let mut o = Self {
+            login_gas: relayer::config::LOGIN_GAS,
             _anvil: anvil,
             owner,
             relayer,
@@ -255,7 +258,10 @@ impl Onboarding {
     }
 
     fn config(&self) -> Config {
-        Config::anvil(self.chain_id, self.stack.factory, self.relayer_address)
+        Config {
+            login_gas: self.login_gas,
+            ..Config::anvil(self.chain_id, self.stack.factory, self.relayer_address)
+        }
     }
 
     /// Link, bind, claim to the wallet, then `refund`.

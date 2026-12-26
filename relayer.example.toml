@@ -79,8 +79,8 @@ request_timeout = "30s"
 concurrency_limit = 64
 
 [limits]
-# Optional, this by default: the gas one identity's session batches may be sponsored
-# per window, as `<count>/<window>` entries; K, M and G count in powers of ten. A
+# Optional, this by default: the gas one identity's session batches may take per
+# window, as `<count>/<window>` entries; K, M and G count in powers of ten. A
 # batch over a full window is WindowFull. A batch with a login, which takes a fresh
 # proof, does not count.
 per_node_gas = "2M/1h,15M/24h"
@@ -90,8 +90,9 @@ per_node_gas = "2M/1h,15M/24h"
 session_gas_limit = 1000000
 repay_gas_limit = 300000
 # Optional, 2000000 by default: what each login of a batch adds to session_gas_limit, at
-# most max_gas_limit, for as many logins as its wallet's threshold and one more. A
-# sign-in is limited so too while onboarding is unsponsored.
+# most max_gas_limit, for as many logins as its wallet's threshold and one more.
+# Creating the wallet counts as a login, so a first sign-in with one login is at most 5M;
+# on a real GitHub proof, with a claim and a swap, one is quoted 3.22M.
 login_gas = 2000000
 # Optional, 10s by default: the longest root delay of a wallet whose queued root
 # operation the relayer executes too, as a second step that the batch's refund pays for.
@@ -106,11 +107,10 @@ max_root_delay = "10s"
 # batch.
 loss_hold = "24h"
 # Optional, true by default except on chain 1: whether the first sign-in of a wallet
-# that never had a session is sponsored; else OnboardingUnsponsored. Never on chain 1.
-# sponsor_onboarding = false
+# that never had a session is relayed; else OnboardingClosed. Never on chain 1.
+# relay_onboarding = false
 # The highest gas limit a request may be priced for: session_gas_limit and five logins,
-# a sign-in at a threshold of 4 with a link. A real-proof onboarding's createAndExecute
-# is priced near 5.6M.
+# a sign-in at a threshold of 4 with a link.
 max_gas_limit = 11000000
 # The most value, in wei, a batch may ask the relayer to front. Unset, no cap.
 # max_value = "10000000000000000"

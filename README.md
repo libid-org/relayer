@@ -1,10 +1,16 @@
 # libID relayer
 
 Sends signed `AUTHORIZED_MODE` batches of libID factory wallets, starting with
-one-transaction onboarding through `WalletFactory.createAndExecute`, and is
-repaid by a refund inside each batch. EIP-7702 accounts are refused as
-`UnknownWallet`. One relayer serves one chain with one key. Each genesis
-identity repays its own losses before it is sponsored again.
+one-transaction onboarding through `WalletFactory.createAndExecute`. EIP-7702
+accounts are refused as `UnknownWallet`. One relayer serves one chain with one
+key.
+
+The relayer pays a batch's gas first and is repaid inside the batch. Every
+batch, a first sign-in too, carries a refund that covers its whole cost, and is
+refused without it. The relayer can still lose when a batch that passed its
+check fails on chain: its gas when it reverts, its gas and the value it was
+fronted when its refund is skipped. Each genesis identity repays its own losses
+before another batch of it is taken.
 
 ## Run
 
@@ -64,10 +70,10 @@ without holding its identity.
   `repay_gas_limit` (`/v1/config`'s `repayGasLimit`), or a sign-in, an
   onboarding or a login of an existing wallet. An identity with no live
   session repays with a sign-in; on chain 1, where onboarding is
-  unsponsored, with a login. Its refund must cover its gas, the debt and the
+  closed, with a login. Its refund must cover its gas, the debt and the
   surcharge, or it is `RefundTooLow`. A repay that runs without repaying,
   reverted or its refund skipped with no refund since its send was pinned,
-  ends the identity's sponsorship: `RepayFailed`. A cancel, a charge the
+  is the identity's last batch: `RepayFailed`. A cancel, a charge the
   relayer cannot attribute, or a failure before broadcast, does not.
 - While the ledger's `spent` is above its `repaid`, quotes and checks add a
   surcharge of `fee_percent` of the price.
@@ -93,7 +99,7 @@ setting, an empty `supported_releases`, a zero `block_time`, `poll_interval`,
 with a `denominator` or `elasticity` of 0, a `session_gas_limit`
 or `repay_gas_limit` of 0 or
 over `max_gas_limit` or `per_node_gas`'s smallest window, a `login_gas` of 0, a
-`max_gas_limit` over `per_ip_gas`'s, `per_ip_gas` without `per_ip`, `sponsor_onboarding = true` on
+`max_gas_limit` over `per_ip_gas`'s, `per_ip_gas` without `per_ip`, `relay_onboarding = true` on
 chain 1, an API port equal to `metrics_port`, and an empty `RELAYER_RPC_URL`,
 `[chain] rpc_url`, `RELAYER_SIGNER` or `[key] signer`.
 
@@ -150,7 +156,7 @@ On `[http] port`:
 
 | Route                  | Body                     | Answer |
 | ---------------------- | ------------------------ | ------ |
-| `GET /v1/config`       |                          | `200` chain id, relayer (the refund address), factory, registry, supported releases, limits (`maxGasLimit`, `sessionGasLimit`, `repayGasLimit`, `loginGas`, `signInGasLimit`, `maxRootDelaySeconds`, …), `feePercent` |
+| `GET /v1/config`       |                          | `200` chain id, relayer (the refund address), factory, registry, supported releases, limits (`maxGasLimit`, `sessionGasLimit`, `repayGasLimit`, `loginGas`, `maxRootDelaySeconds`, …), `feePercent` |
 | `POST /v1/quote`       | `{wallet, create?, data}` | `200 {relayer, callGas, gasLimit, rootGasLimit, maxFeePerGas, l1FeeBound, minRefund, surcharge, debt, validUntil}` |
 | `POST /v1/relay`       | `{wallet, create?, data, gasLimit}` | `202 {id, status}` |
 | `GET /v1/relay/{id}`   |                          | `200 {status, txHashes, blockNumber?, reverted?, error?, root}` |
@@ -159,35 +165,43 @@ On `[http] port`:
 The API answers CORS preflights from any origin, for `GET` and `POST` with a
 `content-type` header; it takes no credentials.
 
-The relayer pays for a batch that signs its wallet in, which takes a fresh
+The relayer sends a batch that signs its wallet in, which takes a fresh
 identity proof: a top-level call of the wallet (itself or `address(0)`) to
 `addSessionByLogin`, or to `linkIdentity` while the wallet has no code or never
 had a session, as a new wallet's onboarding does. With
-`sponsor_onboarding = false`, the default on chain 1, a wallet that never had a
-session, with code or without, is `OnboardingUnsponsored`, and any other's
-sign-in is at most a session batch's limit for its logins (`/v1/config`'s
-`signInGasLimit` with one). A proven identity can still leave two batches with
-logins unpaid there: the first loss is its debt, and the second, lost while
-repaying it, is `RepayFailed` from then on. It
-also pays for a session batch: one of an
-existing factory wallet whose every signature is by a session live at the
-batch's `at`, at most 16 sessions, at most `session_gas_limit` (`/v1/config`'s
-`sessionGasLimit`), its refund calls `(relayer, R, "")`
-anywhere in it and summed. Each login it carries adds `login_gas`
-(`loginGas`) to that limit, up to `max_gas_limit`: a top-level call to a login
-function of its own wallet or another of the factory's, such as `linkIdentity` or
-`removeSessionsByLogin`. Room is for as many logins as the wallet's own threshold,
-read from the chain, 1 before the wallet exists, and one more, for a link or a removal
-beside a sign-in; more logins get no more gas. With the example's limits, a new device
-signs in at any threshold up to 4, one login a platform. A batch of over 8 calls is
-priced at twice its gas or so (see `callGas` below), so a sign-in that long is
-`GasLimitTooHigh` where onboarding is unsponsored, and at a threshold of 4 where it is
-sponsored too. Anything else is `SignInMissing`, quoted or relayed.
+`relay_onboarding = false`, as on chain 1 always, a wallet that never had a
+session, with code or without, is `OnboardingClosed`: its first transaction
+comes from an account with ETH, or the person signs in on another network. The
+relayer also sends a session batch: one of an existing factory wallet whose
+every signature is by a session live at the batch's `at`, at most 16 sessions.
+Anything else is `SignInMissing`, quoted or relayed. The refund calls
+`(relayer, R, "")` may stand anywhere in a batch and are summed.
 
-The largest unpaid batch, by default and with onboarding unsponsored, is 5M gas at a
-threshold of 1, 7M at 2, 9M at 3 and 11M at 4; sponsored, a sign-in may take
-`max_gas_limit` at any. Each login of it spends a fresh real proof, a sign-in's each of
-another account, and the threshold is on chain, raised only by as many platforms' admins.
+A batch's gas limit is at most `session_gas_limit` and `login_gas` for each
+login (`/v1/config`'s `sessionGasLimit` and `loginGas`), up to `max_gas_limit`.
+A login is a top-level call to a login function of its own wallet or another of
+the factory's, such as `linkIdentity` or `removeSessionsByLogin`. Room is for as
+many logins as the wallet's own threshold, read from the chain, 1 before the
+wallet exists, and one more, for a link or a removal beside a sign-in; more
+logins get no more gas. Creating the wallet counts as one login more. With the
+example's limits, a new device signs in at any threshold up to 4, one login a
+platform. A batch of over 15 calls is priced at twice its gas or so (see
+`callGas` below), so most sign-ins that long are `GasLimitTooHigh`.
+
+With the default limits, the most gas a sign-in can cost the relayer, when it
+fails on chain after its check, is:
+
+| Sign-in | Gas | With a link |
+| ------- | --- | ----------- |
+| first, creating the wallet | 5M | 7M |
+| at a threshold of 1, 2, 3, 4 | 3M, 5M, 7M, 9M | 5M, 7M, 9M, 11M |
+
+A first sign-in on a real GitHub proof, with a bind, a claim, a 250k swap and
+the refund, is quoted 3.22M. Each login spends a fresh real proof, a sign-in's
+each of another account, and the threshold is on chain, raised only by as many
+platforms' admins. A proven identity can leave two such batches unpaid: the
+first loss is its debt, and the second, lost while repaying it, is
+`RepayFailed` from then on.
 
 A below-quorum draft's dummy signature stops its run before the
 session rules' check, so a quote adds that check's gas for a draft that carries
@@ -241,7 +255,7 @@ batch can sign that batch: a new device's key alone, or two platforms'
 logins at 2 of 3. A login after any other call signs only from the next
 second. Below quorum a call of the wallet itself is an admin operation,
 which the wallet refuses, so a new device signs in with its login at the
-head of its batch. A below-quorum session batch is sponsored.
+head of its batch. A below-quorum session batch is relayed.
 `removeSessionsByLogin` does not count: it adds a session only when its
 payload carries a key.
 
@@ -250,7 +264,7 @@ payload carries a key.
 signatures and a zero `callGas` floor per call. A quote's `callGas` is an
 array, one floor per call, the least gas the wallet gives that call: what it
 used and a quarter, measured on cuts of the draft (its first `k` calls) run
-in one block, for batches of up to 8 calls, at most the whole run's gas; a
+four a block, for batches of up to 15 calls, at most the whole run's gas; a
 longer batch, or one whose cuts do not run, gets the whole run's gas for
 each. Of a cut billed at its EIP-7623 calldata floor, the call after it is
 measured from its calldata alone. The gas limit is
@@ -305,9 +319,9 @@ A refusal is `{"error": {"name", "message", "args"?, "contract"?}}`:
 
 | Status | Names |
 | ------ | ----- |
-| `400`  | `BadRequest`, `NoncanonicalData`, `RefundMissing`, `SignInMissing`, `OnboardingUnsponsored`, `RefundTooLow`, `GasLimitTooLow`, `GasLimitTooHigh`, `TooLarge`, `ValueTooHigh`, `UnknownWallet`, `UnsupportedRelease`, `Expired`, `DeadlineTooFar`, a reverting batch's decoded error (`Reverted` when unknown) |
+| `400`  | `BadRequest`, `NoncanonicalData`, `RefundMissing`, `SignInMissing`, `OnboardingClosed`, `RefundTooLow`, `GasLimitTooLow`, `GasLimitTooHigh`, `TooLarge`, `ValueTooHigh`, `UnknownWallet`, `UnsupportedRelease`, `Expired`, `DeadlineTooFar`, a reverting batch's decoded error (`Reverted` when unknown) |
 | `402`  | `DebtOwed`: repay `args.debt` first, with a batch of refund calls only or a sign-in |
-| `403`  | `RepayFailed`: a repay of the identity failed; it is not sponsored |
+| `403`  | `RepayFailed`: a repay of the identity failed; its batches are not taken again |
 | `404`  | `UnknownRequest` |
 | `408`  | past `request_timeout` |
 | `409`  | `IdentityBusy`: another request of the identity is in flight, `args.id` |

@@ -1,7 +1,7 @@
 //! The relayer's database. One row per genesis identity holds its last request: the
 //! transaction to send, what was signed for it, and what that cost. A second row holds
 //! the request's second step, when it has one. Beside the rows are the key's next nonce,
-//! what each identity owes, and how much gas was sponsored.
+//! what each identity owes, and the gas its windows count.
 //!
 //! A receipt can move to another block or vanish in a reorg. So a row's [`Charge`] is
 //! never added to: booking one takes back the one before it.
