@@ -179,7 +179,7 @@ function of its own wallet or another of the factory's, such as `linkIdentity` o
 `removeSessionsByLogin`. Room is for as many logins as the wallet's own threshold,
 read from the chain, 1 before the wallet exists, and one more, for a link or a removal
 beside a sign-in; more logins get no more gas. With the example's limits, a new device
-signs in at any threshold up to 4, one login a platform. A batch of over 8 calls is
+signs in at any threshold up to 4, one login a platform. A batch of over 15 calls is
 priced at twice its gas or so (see `callGas` below), so most sign-ins that long are
 `GasLimitTooHigh` where onboarding is unsponsored, and where it is sponsored those at a
 threshold of 4, or of 3 with a link. Anything else is `SignInMissing`, quoted or relayed.
@@ -250,7 +250,7 @@ payload carries a key.
 signatures and a zero `callGas` floor per call. A quote's `callGas` is an
 array, one floor per call, the least gas the wallet gives that call: what it
 used and a quarter, measured on cuts of the draft (its first `k` calls) run
-in one block, for batches of up to 8 calls, at most the whole run's gas; a
+four a block, for batches of up to 15 calls, at most the whole run's gas; a
 longer batch, or one whose cuts do not run, gets the whole run's gas for
 each. Of a cut billed at its EIP-7623 calldata floor, the call after it is
 measured from its calldata alone. The gas limit is

@@ -665,16 +665,22 @@ fn relay_limit(
     Ok(required)
 }
 
-/// The most calls a batch may have for its cuts to be run.
-const PREFIXES: usize = 8;
+/// The most calls a batch may have for its cuts to be run: two over a client's longest
+/// sign-in at a threshold of 4, its logins, a session, a bind, four claims, an approval,
+/// a swap and the refund.
+const PREFIXES: usize = 15;
+
+/// The most cuts one request runs. A node runs them on one block's gas and its own cap,
+/// 50M by default on reth: four of the longest sign-in, with a link, use at most 32M.
+const CUTS: usize = 4;
 
 /// A cut of a batch: the gas it used, and its EIP-7623 calldata floor.
 pub(crate) type Cut = (u64, u64);
 
 /// Each cut of `message`'s batch, its first `k` calls with their floors for `k` from 0
-/// to all, run in one block at `time` to its signatures, which sign only the whole
-/// batch. `None` with over [`PREFIXES`] calls, or a cut that does not run to them; a
-/// node error as `Node`.
+/// to all, run [`CUTS`] a request, in a block at `time`, to its signatures, which sign
+/// only the whole batch. `None` with over [`PREFIXES`] calls, or a cut that does not run
+/// to them; a node error as `Node`.
 pub(crate) async fn cuts<P: Provider>(
     provider: &P,
     config: &Config,
@@ -701,7 +707,10 @@ pub(crate) async fn cuts<P: Provider>(
     };
     let input = |c: &TransactionRequest| c.input().map(|i| gas::floor(i));
     let floors: Vec<_> = cuts.iter().map(|c| input(c).unwrap_or_default()).collect();
-    let runs = gas::simulate_all(provider, cuts, time).await?;
+    let mut runs = vec![];
+    for cuts in cuts.chunks(CUTS) {
+        runs.extend(gas::simulate_all(provider, cuts.to_vec(), time).await?);
+    }
     let unsigned = IWebWallet::ExecutionNotSigned::SELECTOR;
     let ran = |r: &SimCallResult| r.status || r.return_data[..] == unsigned;
     if runs.len() != executions.len() + 1 || !runs.iter().all(ran) {

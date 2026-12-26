@@ -1145,10 +1145,10 @@ async fn a_new_devices_login_at_the_head_signs_its_batch() {
 }
 
 /// A call that burns most of the run is quoted at most the whole run's gas, not its
-/// own and a quarter; a batch of 8 calls is quoted per call, and one of over 8 the
-/// whole run's for each.
+/// own and a quarter; a batch of 15 calls is quoted per call, though its cuts together
+/// use more than a block's gas, and one of over 15 the whole run's for each.
 #[tokio::test]
-async fn floors_are_at_most_the_run_and_the_run_past_8_calls() {
+async fn floors_are_at_most_the_run_and_the_run_past_15_calls() {
     let o = Onboarding::new(true).await;
     o.land(&o.sign(&o.onboarding()).await, o.value).await;
     let burner = Address::repeat_byte(0xb0);
@@ -1181,16 +1181,22 @@ async fn floors_are_at_most_the_run_and_the_run_past_8_calls() {
     );
     let (q, run) = quoted(&b).await;
     assert_eq!(q.call_gas[1], run, "{:?}", q.call_gas);
-    let empty = call(Address::repeat_byte(0x33), U256::ZERO, vec![]);
+    // The rest after 4M gas: anvil's block holds seven such cuts.
+    o.set_code(burner, "620258005b600190038060045700").await;
+    let (burn, empty) = (
+        call(burner, U256::ZERO, vec![]),
+        call(Address::repeat_byte(0x33), U256::ZERO, vec![]),
+    );
     let batch = |empties: usize| {
         let mut calls = vec![empty.clone(); empties];
+        calls.insert(0, burn.clone());
         calls.push(o.repay(r));
         Batch(o.signing_in(2, calls), o.value, vec![&o.k], None)
     };
-    let (q, run) = quoted(&batch(6)).await; // eight calls: measured on its cuts
-    assert!(q.call_gas[1] < run, "{:?}", q.call_gas);
-    let (q, run) = quoted(&batch(7)).await;
-    assert_eq!(q.call_gas, vec![run; 9]);
+    let (q, run) = quoted(&batch(12)).await; // fifteen calls: measured on its cuts
+    assert!(q.call_gas[2..].iter().all(|&g| g < run / 10), "{q:?}");
+    let (q, run) = quoted(&batch(13)).await;
+    assert_eq!(q.call_gas, vec![run; 16]);
 }
 
 /// A session batch over `session_gas_limit`, and a repay batch quoted over
