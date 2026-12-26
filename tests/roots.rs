@@ -798,6 +798,36 @@ async fn a_queued_step_goes_with_its_batchs_refund() {
     }
 }
 
+/// A reorg that removes the second step alone, lost by the node too: the same
+/// transaction is sent again and charged once, and its batch stays included.
+#[tokio::test]
+async fn a_second_step_a_reorg_removed_is_sent_again() {
+    let (o, path, r) = Onboarding::live("root-reorg-step").await;
+    let start = o.relayer_nonce().await;
+    let id = o.relayed(&r, o.delaying(5)).await;
+    o.first_step(&r, id).await;
+    o.mine(1).await;
+    r.tick().await.unwrap();
+    let snapshot = o.owner.anvil_snapshot().await.unwrap();
+    let first = o.settled(&r, id, included).await;
+    assert!(o.owner.anvil_revert(snapshot).await.unwrap());
+    o.owner.anvil_drop_all_transactions().await.unwrap();
+    r.tick().await.unwrap();
+    let report = r.status(id).await.unwrap();
+    let (batch, mut sent) = (included(&report.status), report.tx_hashes.clone());
+    let step = second(report).status;
+    assert!(batch && matches!(step, Status::Sent), "{step:?}");
+    let again = o.settled(&r, id, included).await;
+    assert_eq!(again.tx_hashes, first.tx_hashes);
+    assert_eq!(o.relayer_nonce().await, start + 2);
+    assert_eq!((o.delay().await, debts(&path)), (5, U256::ZERO));
+    sent.extend(again.tx_hashes);
+    let ledger = rusqlite::Connection::open(&path).unwrap();
+    let spent = ledger.query_row("SELECT spent FROM ledger", [], |r| r.get(0));
+    let spent = U256::from_be_slice(&spent.unwrap() as &Vec<u8>);
+    assert_eq!(spent, o.costs(&sent).await);
+}
+
 /// The refund's fee cap is the second step's too, whatever the base fee does meanwhile:
 /// the quoted refund still sends it at three times the base fee. The least one that is
 /// relayed waits for the fee to fall, behind no other batch, for ten minutes at most.
