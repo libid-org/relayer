@@ -132,8 +132,7 @@ impl std::error::Error for Stop {}
 /// The fee-history percentile a cancel's tip is read at.
 const CANCEL_PERCENTILE: f64 = 90.0;
 
-/// How long a tick keeps trying queued requests while they fail. The rest wait for the
-/// next tick.
+/// [`Relayer::failing_tick`] at start.
 const FAILING_TICK: Duration = Duration::from_secs(5);
 
 /// What a tick leaves for the next one. Its lock lets one tick run at a time.
@@ -193,6 +192,9 @@ pub struct Relayer<P> {
     /// The balance at the last tick.
     balance: Mutex<Option<U256>>,
     ticking: tokio::sync::Mutex<Ticking>,
+    /// How long a tick keeps trying queued requests while they fail. The rest wait for
+    /// the next tick.
+    pub failing_tick: Duration,
 }
 
 impl<P: Provider> Relayer<P> {
@@ -227,6 +229,7 @@ impl<P: Provider> Relayer<P> {
             operator_fee: AtomicBool::new(false),
             balance: Mutex::new(None),
             ticking: Default::default(),
+            failing_tick: FAILING_TICK,
         })
     }
 
@@ -441,7 +444,7 @@ impl<P: Provider> Relayer<P> {
     }
 
     /// Send the oldest queued request. When it fails, try the next one at a new head,
-    /// until the tick has run for [`FAILING_TICK`].
+    /// until the tick has run for `failing_tick`.
     async fn send_queue(
         &self,
         ticking: &mut Ticking,
@@ -454,7 +457,7 @@ impl<P: Provider> Relayer<P> {
             let id = queued.id;
             let failed = self.send(ticking, queued, &head, nonce, balance).await?;
             ticking.send.clear(id); // out of the queue
-            if !failed || started.elapsed() >= FAILING_TICK {
+            if !failed || started.elapsed() >= self.failing_tick {
                 break;
             }
             head = gas::head(&self.provider, &self.config)

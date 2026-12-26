@@ -8,7 +8,10 @@ include!("common/onboarding.rs");
 
 type Rel = Relayer<DynProvider>;
 
-use std::sync::atomic::AtomicU8;
+use std::{
+    sync::atomic::AtomicU8,
+    time::Duration,
+};
 
 use alloy::eips::BlockId;
 use relayer::relay::Stop;
@@ -195,7 +198,7 @@ const AGES: u64 = 20;
 /// Mines a block [`AGES`] later before it answers the next receipt.
 const ARRIVES: u8 = 21;
 
-const SLOWLY: std::time::Duration = std::time::Duration::from_secs(3);
+const SLOWLY: Duration = Duration::from_secs(1);
 
 type Boxed<'a, T> =
     alloy::transports::BoxFuture<'a, alloy::transports::TransportResult<T>>;
@@ -1346,7 +1349,8 @@ async fn a_nonce_behind_the_ledger_with_none_in_flight_pauses_sending() {
 #[tokio::test]
 async fn a_request_priced_out_while_queued_fails_and_the_next_is_sent() {
     let mut o = Onboarding::new(true).await;
-    let r = o.start(&db("outbid")).await.unwrap();
+    let mut r = o.start(&db("outbid")).await.unwrap();
+    r.failing_tick = Duration::MAX;
     o.owner.anvil_set_auto_mine(false).await.unwrap();
     let ahead = o.queue(&r).await;
     r.tick().await.unwrap();
@@ -1456,7 +1460,8 @@ async fn an_underfunded_relayer_pauses_before_its_send() {
 #[tokio::test]
 async fn a_first_send_the_node_refuses_fails_and_the_next_is_sent() {
     let mut o = Onboarding::new(true).await;
-    let (r, mode) = o.armable(&db("oversized")).await;
+    let (mut r, mode) = o.armable(&db("oversized")).await;
+    r.failing_tick = Duration::MAX;
     let id = o.queue(&r).await;
     o.other_identity(1).await;
     let next = o.queue(&r).await;
@@ -1476,25 +1481,32 @@ async fn a_first_send_the_node_refuses_fails_and_the_next_is_sent() {
 }
 
 /// Sends the node refuses slowly fail one after another until the tick has run
-/// `FAILING_TICK`; the rest wait for the next tick.
+/// `failing_tick`, 5 seconds by default; the rest wait for the next tick.
 #[tokio::test]
 async fn a_tick_of_failing_sends_ends_with_the_rest_queued() {
-    let mut o = Onboarding::new(true).await;
-    let (r, mode) = o.armable(&db("slow")).await;
-    let mut ids = vec![o.queue(&r).await];
-    for n in 1..=2 {
-        o.other_identity(n).await;
-        ids.push(o.queue(&r).await);
+    // A stall ends a tick sooner, never later.
+    for (limit, fail) in [(SLOWLY * 2, 1..=2), (Duration::MAX, 3..=3)] {
+        let mut o = Onboarding::new(true).await;
+        let (mut r, mode) = o.armable(&db("slow")).await;
+        assert_eq!(r.failing_tick, Duration::from_secs(5));
+        r.failing_tick = limit;
+        let mut ids = vec![o.queue(&r).await];
+        for n in 1..=2 {
+            o.other_identity(n).await;
+            ids.push(o.queue(&r).await);
+        }
+        mode.store(SLOW, Ordering::Relaxed);
+        r.tick().await.unwrap();
+        let mut statuses = Vec::new();
+        for id in &ids {
+            statuses.push(r.status(*id).await.unwrap().status);
+        }
+        let failed = |s: &&Status| matches!(s, Status::Failed(Refusal::Node(_)));
+        let failed = statuses.iter().take_while(failed).count();
+        assert!(fail.contains(&failed), "{limit:?}: {statuses:?}");
+        let queued = |s: &Status| matches!(s, Status::Queued);
+        assert!(statuses[failed..].iter().all(queued), "{statuses:?}");
     }
-    mode.store(SLOW, Ordering::Relaxed);
-    r.tick().await.unwrap();
-    let mut statuses = Vec::new();
-    for id in &ids {
-        statuses.push(r.status(*id).await.unwrap().status);
-    }
-    let failed = |s: &Status| matches!(s, Status::Failed(Refusal::Node(_)));
-    assert!(statuses[..2].iter().all(failed), "{statuses:?}");
-    assert!(matches!(statuses[2], Status::Queued), "{statuses:?}");
 }
 
 /// A batch that lands in a block that arrives during the tick, seconds after the head the
@@ -1542,7 +1554,8 @@ async fn a_batch_in_a_block_that_arrives_mid_tick_gets_its_second_step() {
 #[tokio::test]
 async fn a_send_after_a_failed_one_is_checked_at_the_head_then() {
     let mut o = Onboarding::new(true).await;
-    let (r, mode) = o.armable(&db("aged")).await;
+    let (mut r, mode) = o.armable(&db("aged")).await;
+    r.failing_tick = Duration::MAX;
     let failing = o.queue(&r).await;
     o.other_identity(1).await;
     let window = o.config().inclusion_window.as_secs();
@@ -1565,7 +1578,8 @@ async fn a_send_after_a_failed_one_is_checked_at_the_head_then() {
 #[tokio::test]
 async fn a_first_send_the_node_refuses_for_now_is_tried_again() {
     let mut o = Onboarding::new(true).await;
-    let (r, mode) = o.armable(&db("full")).await;
+    let (mut r, mode) = o.armable(&db("full")).await;
+    r.failing_tick = Duration::MAX;
     let id = o.queue(&r).await;
     o.other_identity(1).await;
     let next = o.queue(&r).await;
