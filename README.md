@@ -316,14 +316,14 @@ docker compose down -v
 
 The API is on `127.0.0.1:8080`, metrics on `:9090`, anvil on `:8545`. The
 `deploy` one-shot (`examples/deploy_local.rs`) deploys the contracts' test
-stack, whose verifiers, X's and GitHub's, check no proof, and writes the
-relayer's file. The
-relayer signs with anvil's dev key #1, a public key: never fund it on a real
-chain. Run `down -v` before starting again: a ledger on a fresh anvil fails
-the nonce check. Anvil mines only on transactions, so a paid row there stays
-until `receipt_lag_blocks` more blocks are mined. Beside `relayer.toml`, the
-one-shot writes `stack.json`, the addresses a page passes the client: the wallet
-registry's, the identity registry's and the escrow's.
+stack, whose verifiers, X's, GitHub's and Telegram's, check no proof, and
+writes the relayer's file. The relayer signs with anvil's dev key #1, a public
+key: never fund it on a real chain. Run `down -v` before starting again: a
+ledger on a fresh anvil fails the nonce check. Anvil mines only on
+transactions, so a paid row there stays until `receipt_lag_blocks` more blocks
+are mined. Beside `relayer.toml`, the one-shot writes `stack.json`, the
+addresses a page passes the client: the wallet registry's, the identity
+registry's and the escrow's.
 
 ## Client
 

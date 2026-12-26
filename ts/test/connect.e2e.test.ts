@@ -67,7 +67,7 @@ import {
 const API = 'http://127.0.0.1:8080'
 const ANVIL = 'http://127.0.0.1:8545'
 const repo = join(import.meta.dirname, '..', '..')
-const [X, GITHUB] = [platformId('x'), platformId('github')]
+const [X, GITHUB, TELEGRAM] = ['x', 'github', 'telegram'].map(platformId)
 const ONE = parseEther('1')
 
 const admin: SessionPolicy = {
@@ -110,7 +110,7 @@ async function stack() {
     config,
     sender,
     native,
-    stubs: { [X]: await stub(X), [GITHUB]: await stub(GITHUB) },
+    stubs: { [X]: await stub(X), [GITHUB]: await stub(GITHUB), [TELEGRAM]: await stub(TELEGRAM) },
   }
 }
 let s: Awaited<ReturnType<typeof stack>>
@@ -269,17 +269,17 @@ async function root(wallet: Address, signer: Signer, { data }: { data: Hex }) {
   await later(1)
   await send(calls.webWallet.executeRoot(wallet, keccak256(data)))
 }
-/// Links the GitHub account into the wallet, by a login of it that names the wallet.
-async function link({ wallet, signer }: { wallet: Address; signer: Signer }, github: Person) {
+/// Links the account into the wallet, by a login of it that names the wallet.
+async function link({ wallet, signer }: { wallet: Address; signer: Signer }, p: Person) {
   const names = walletTransactionData(s.config.chainId, wallet, wallet, '0x', admin)
-  const { proof } = await prove(github, LINK_IDENTITY_DOMAIN, names)
+  const { proof } = await prove(p, LINK_IDENTITY_DOMAIN, names)
   const fee = await client.readContract({
     address: s.page.registry,
     abi: walletRegistryAbi,
     functionName: 'quote',
-    args: [GITHUB, 1],
+    args: [p.platform, 1],
   })
-  await act(wallet, signer, calls.webWallet.linkIdentity(wallet, fee, GITHUB, 1, proof.payload))
+  await act(wallet, signer, calls.webWallet.linkIdentity(wallet, fee, p.platform, 1, proof.payload))
   return fee
 }
 
@@ -431,25 +431,33 @@ describe('connect', { timeout: 240_000 }, () => {
     await expect(late).rejects.toMatchObject({ name: 'StaleProof' })
   })
 
-  test('a wallet that takes two platforms asks for the second login, and connects by both', async () => {
-    const user = await settled()
-    const { p, wallet, signer } = user
-    const github = person(GITHUB)
-    const fee = await link(user, github)
-    await connected([await login(github)], { wallet })
-    await root(wallet, signer, calls.webWallet.setThreshold(wallet, 2))
-    for (const [one, other] of [
-      [p, github],
-      [github, p],
-    ]) {
-      const first = await login(one)
-      const e = await connect({ ...s.page, ...first, wallet }).catch((e) => e)
-      expect(e).toBeInstanceOf(MoreSignersNeeded)
-      expect(e).toMatchObject({ wallet, threshold: 2, needed: 1, counted: [one.platform] })
-      const done = await connected([first, await login(other)])
-      expect(done).toMatchObject({ wallet, created: false, loginFee: fee })
-    }
-  })
+  test.each([2, 3])(
+    'a wallet that takes %i platforms asks for each login, and connects by all',
+    async (threshold) => {
+      const user = await settled()
+      const { p, wallet, signer } = user
+      const accounts = [p, person(GITHUB), person(TELEGRAM)].slice(0, threshold)
+      let loginFee = 0n
+      for (const other of accounts.slice(1)) {
+        loginFee += await link(user, other)
+        await connected([await login(other)], { wallet })
+      }
+      await root(wallet, signer, calls.webWallet.setThreshold(wallet, threshold))
+      for (const order of [accounts, [...accounts].reverse()]) {
+        const logins = [await login(order[0])]
+        for (const next of order.slice(1)) {
+          const [first, ...more] = logins
+          const e = await connect({ ...s.page, ...first, more, wallet }).catch((e) => e)
+          expect(e).toBeInstanceOf(MoreSignersNeeded)
+          const counted = logins.map((l) => l.proof.platformId)
+          const needed = threshold - logins.length
+          expect(e).toMatchObject({ wallet, threshold, needed, counted, linked: threshold })
+          logins.push(await login(next))
+        }
+        expect(await connected(logins)).toMatchObject({ wallet, created: false, loginFee })
+      }
+    },
+  )
 
   test('an account unlinked from one wallet connects to another, then to its own', async () => {
     const github = person(GITHUB)

@@ -1,8 +1,8 @@
 //! The wallet stack on a fresh anvil, and a relayer file for it: compose.yaml's
-//! one-shot `deploy`. Dev only: the stack's verifiers, X's at no fee and GitHub's at one,
-//! are stubs that check no proof. Beside the file, `stack.json` names the stack's
-//! wallet registry, identity registry and escrow, which a page reads and the relayer
-//! does not.
+//! one-shot `deploy`. Dev only: the stack's verifiers, GitHub's at a fee, X's and
+//! Telegram's at none, are stubs that check no proof. Beside the file, `stack.json`
+//! names the stack's wallet registry, identity registry and escrow, which a page reads
+//! and the relayer does not.
 //!
 //! Run again with the file's factory deployed, it leaves both be; on an anvil that is
 //! neither fresh nor deployed by it, it refuses.
@@ -78,16 +78,18 @@ async fn main() -> Result<(), Error> {
     }
     let artifacts = Artifacts::embedded();
     let stack = deploy_wallet_stack(&provider, &artifacts, owner).await?;
-    let (github, fee) = (
-        PlatformVerifier::GitHub.platform_id(),
-        U256::from(GITHUB_FEE),
-    );
-    let stub =
-        deploy_stub_platform_verifier(&provider, &artifacts, github, fee, None).await?;
     let verifiers = CeremonyProofVerifier::new(stack.proof_verifier, &provider);
-    let set = verifiers.setVerifier(github, 1, stub).send().await?;
-    if !set.get_receipt().await?.status() {
-        return Err("CeremonyProofVerifier.setVerifier reverted".into());
+    for (platform, fee) in [
+        (PlatformVerifier::GitHub, GITHUB_FEE),
+        (PlatformVerifier::Telegram, 0),
+    ] {
+        let (id, fee) = (platform.platform_id(), U256::from(fee));
+        let stub =
+            deploy_stub_platform_verifier(&provider, &artifacts, id, fee, None).await?;
+        let set = verifiers.setVerifier(id, 1, stub).send().await?;
+        if !set.get_receipt().await?.status() {
+            return Err("CeremonyProofVerifier.setVerifier reverted".into());
+        }
     }
     let relayer = provider.get_accounts().await?[1];
     let file = include_str!("deploy_local.toml")

@@ -14,7 +14,7 @@ The tests run `connect` as a page does, each for a new user:
   tips a handle through `relaySession`;
 - a captured wallet is left for the person's next one, with the handle;
 - an older login is refused after a newer one;
-- a wallet that takes two platforms asks for the second login;
+- a wallet that takes two platforms, or three, asks for each further login;
 - an account unlinked from one wallet connects to another, then to its own.
 
 The stack's verifiers check no proof: each test tells them whom a login names
