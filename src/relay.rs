@@ -733,7 +733,9 @@ impl<P: Provider> Relayer<P> {
         if let Err(refusal) = vouched.and(run) {
             return self.refuse(&mut ticking.send, id, refusal, head);
         }
-        self.ledger.commit(id, &attempt, worst, head)?;
+        if !self.ledger.commit(id, &attempt, worst, head)? {
+            return Ok(true);
+        }
         match self.first_broadcast(&attempt, &refund).await? {
             Some(refusal) => self.refuse(&mut ticking.send, id, refusal, head),
             None => Ok(false),

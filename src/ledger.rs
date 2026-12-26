@@ -80,6 +80,9 @@ const FAILED_KEPT: Duration = Duration::from_secs(3600);
 /// How long after it is ready a second step that is refused may wait to be sent.
 const STEP_WAIT: Duration = Duration::from_secs(600);
 
+/// How long a second step that was refused waits for its next try.
+const STEP_PAUSE: Duration = Duration::from_secs(15);
+
 /// The `dimension` of an identity's gas windows.
 const NODE_GAS: &str = "node-gas";
 
@@ -87,7 +90,7 @@ const NODE_GAS: &str = "node-gas";
 const IP_GAS: &str = "ip-gas";
 
 /// The schema version a database must have, in `PRAGMA user_version`.
-const VERSION: i32 = 14;
+const VERSION: i32 = 15;
 
 /// The tables, created in a new database.
 const SCHEMA: &str = include_str!("schema.sql");
@@ -505,20 +508,24 @@ impl Ledger {
         Ok(())
     }
 
-    /// Put off `id`, a queued second step, by a second, while it may wait at `now`. False
-    /// after that, and for a batch.
+    /// Put off `id`, a queued second step, by [`STEP_PAUSE`], while it may wait at `now`.
+    /// From then on it goes after the batches, and [`Self::queue`] may replace it. False
+    /// once its time is over, and for a batch.
     pub(crate) fn put_off(&self, id: B256, now: u64) -> Result<bool, Error> {
-        let sql = "UPDATE identities SET not_before = ?2 + 1 \
+        let sql = "UPDATE identities SET waits = 1, \
+                   not_before = min(?2 + ?3, retry_until) \
                    WHERE id = ?1 AND ?2 < retry_until";
-        Ok(self.db().execute(sql, params![&id[..], now])? == 1)
+        let at = params![&id[..], now, STEP_PAUSE.as_secs()];
+        Ok(self.db().execute(sql, at)? == 1)
     }
 
-    /// The next request to send at `now`: a second step that is ready, else the oldest.
+    /// The next request to send at `now`: a second step that is ready and was not put off,
+    /// then the oldest batch, then the oldest step.
     pub(crate) fn queued(&self, now: u64) -> Result<Option<Queued>, Error> {
         let sql = format!(
             "SELECT id, tx, deadline, wallet, {REFUND} FROM identities \
              WHERE status = 'queued' AND not_before <= ?1 \
-             ORDER BY step DESC, rowid LIMIT 1"
+             ORDER BY step > waits DESC, step, rowid LIMIT 1"
         );
         let row = |r: &Row| {
             Ok(Queued {
@@ -589,14 +596,15 @@ impl Ledger {
 
     /// Store the signed `a`, before it is broadcast, and move the next nonce past it.
     /// `worst` is the most it can cost; the row keeps the highest of its transactions.
-    /// `head` is the block the send was checked at.
+    /// `head` is the block the send was checked at. False when `id` is gone, replaced by
+    /// its identity's next batch meanwhile: `a` must not be sent.
     pub(crate) fn commit(
         &self,
         id: B256,
         a: &Attempt,
         worst: U256,
         head: &Head,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let mut db = self.db();
         let tx = db.transaction()?;
         let (raw, worst) = (&a.raw[..], worst.to_be_bytes::<32>());
@@ -610,7 +618,7 @@ impl Ledger {
                 params![&id[..], raw, hashes, worst],
             )?;
         } else {
-            tx.execute(
+            let found = tx.execute(
                 "UPDATE identities SET status = 'sent', at = unixepoch(), nonce = ?2, \
                  send = ?3, cancel = NULL, hashes = ?4, signed_at = ?5, pinned = ?6, \
                  worst = ?7 WHERE id = ?1",
@@ -624,9 +632,13 @@ impl Ledger {
                     worst
                 ],
             )?;
+            if found == 0 {
+                return Ok(false);
+            }
         }
         tx.execute("UPDATE nonce SET next = max(next, ?1)", [a.nonce + 1])?;
-        Ok(tx.commit()?)
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Undo [`Self::commit`] of a first send that the node refused: its nonce is free and
@@ -678,7 +690,7 @@ impl Ledger {
 
     /// Move `id` to the state `to`. The receipt, charge and failure given replace the
     /// ones stored, so leaving them out takes them back. False when it was in that state
-    /// already.
+    /// already, or is gone.
     fn set_state(
         &self,
         id: B256,
@@ -694,7 +706,10 @@ impl Ledger {
         let mut db = self.db();
         let db = db.transaction()?;
         let sql = "SELECT status FROM identities WHERE id = ?1";
-        let was = db.query_row(sql, [&id[..]], |r| state(r, 0))?;
+        let was = db.query_row(sql, [&id[..]], |r| state(r, 0)).optional()?;
+        let Some(was) = was else {
+            return Ok(false);
+        };
         db.execute(
             "UPDATE identities SET at = iif(status = ?2, at, unixepoch()), status = ?2, \
              done = 0, block = ?3, reverted = ?4, failure = ?5, detail = ?6, \
@@ -910,8 +925,8 @@ fn stored(db: &Connection, id: B256) -> Result<Option<State>, Refusal> {
 }
 
 /// Check that `identity`'s rows are free for `id`: there are none, or failed or done
-/// ones. `IdentityBusy` with the batch's id when another request has one. When `id`
-/// itself is stored, its state.
+/// ones, or a second step that was put off. `IdentityBusy` with the batch's id when
+/// another request has one. When `id` itself is stored, its state.
 #[allow(clippy::result_large_err)] // the `Refusal` that `relay` returns
 fn admit(
     db: &Connection,
@@ -923,7 +938,8 @@ fn admit(
     }
     let sql = "SELECT b.id FROM identities b JOIN identities s \
                USING (platform, id_node) WHERE platform = ?1 AND id_node = ?2 \
-               AND s.status != 'failed' AND NOT s.done ORDER BY b.step LIMIT 1";
+               AND s.status != 'failed' AND NOT s.done \
+               AND NOT (s.status = 'queued' AND s.waits) ORDER BY b.step LIMIT 1";
     let found = db.query_row(sql, [&platform[..], &id_node[..]], |r| b256(r, 0));
     match found.optional().map_err(ledger_failure)? {
         Some(id) => Err(Refusal::IdentityBusy { id }),
@@ -950,7 +966,7 @@ fn unheld(
     }
 }
 
-/// Write the queued row, over a failed one.
+/// Write the queued row in place of the identity's rows, which [`admit`] found free.
 fn insert_queued(
     db: &Connection,
     id: B256,
@@ -975,8 +991,10 @@ fn insert_queued(
         client,
         word(checked.reserved)
     ];
+    let sql = "DELETE FROM identities WHERE platform = ?1 AND id_node = ?2";
+    db.execute(sql, [&platform[..], &id_node[..]])?;
     db.execute(
-        "INSERT OR REPLACE INTO identities (platform, id_node, id, wallet, tx, net, l1, \
+        "INSERT INTO identities (platform, id_node, id, wallet, tx, net, l1, \
          deadline, owed, surcharge, repay, client_key, reserved, status) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'queued')",
         row,

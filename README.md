@@ -34,7 +34,8 @@ after it failed. A batch's row stays to be read as long as its second step's,
 without holding its identity.
 
 - An identity has one request in flight: another is `IdentityBusy` until the
-  row is dropped or failed, and its second step's too. Before its check, a
+  row is dropped or failed, and its second step's too, unless that was put
+  off: the next request replaces it. Before its check, a
   relay answers only for its own id; busy answers after it, so a batch the
   wallet's key did not sign is refused by its check and learns nothing of the
   identity's request.
@@ -197,12 +198,18 @@ status' `root` is null without a second step. Else its `status` is `waiting` unt
 batch lands, then the step's own, as a request's, beside its `txHashes`; `skipped` when
 the batch brought none: it failed, was cancelled or reverted, or did not repay. A step
 is `failed` when it is not sent: the operation is gone, executed or cancelled by
-someone else (`RootOperationUnknown`), reverts, or takes more gas. What may pass keeps
-it `queued` for up to 10 minutes after the operation is ready, its identity busy: a
-base fee over what the refund kept, an operation not ready after all, or a node error.
-One that an outage or a pause held for longer is still tried once. The refund keeps
-the step's worst cost whatever becomes of it, so a step leaves no debt. With a longer delay, or several operations in one batch, their
-owner has each executed another way.
+someone else (`RootOperationUnknown`), reverts, or takes more gas. What may pass puts it
+off, still `queued`: a base fee over what the refund kept, an operation not ready after
+all, or a node error. It is then tried every 15 seconds, after the batches in the queue,
+for up to 10 minutes after the operation is ready. One that an outage or a pause held for
+longer is still tried once. The refund keeps the step's worst cost whatever becomes of
+it, so a step leaves no debt. With a longer delay, or several operations in one batch,
+their owner has each executed another way.
+
+A step that was put off does not hold its identity: `receipt_lag_blocks` after its batch
+landed, the identity's next request replaces it, such as one that cancels the operation.
+The step is then never sent, its batch's id is `UnknownRequest`, and an operation that is
+not cancelled stays queued in the wallet, for anyone to execute.
 
 Session batches count their gas in their identity's windows, `per_node_gas`:
 over a full one a relay is `WindowFull` until it ends (`args.until`). A batch with a
@@ -249,7 +256,8 @@ A status is `queued`, `sent`, `included`, `cancelled` or `failed`;
 once its row is dropped (see [Ledger](#ledger)) the request is
 `404 UnknownRequest`. Relaying the same request again answers its current
 status; a failed one is checked and queued again. A later request of the same
-identity replaces a failed one, and the failed id is then `UnknownRequest`.
+identity replaces a failed one, or one whose second step failed or was put off, and
+the replaced id is then `UnknownRequest`.
 
 A batch whose signed transaction would be over 128 KiB, which node
 pools refuse, is `TooLarge`; `/v1/config` gives that bound as

@@ -25,6 +25,35 @@ fn second(report: Report) -> Report {
     }
 }
 
+/// Drops the second steps in the ledger at `.1`, once `.2` arms it, as a send is checked:
+/// what a next batch of theirs that is relayed then does to one that was put off.
+#[derive(Clone)]
+struct Replacing(DynProvider, PathBuf, std::sync::Arc<AtomicUsize>);
+
+impl Provider for Replacing {
+    fn root(&self) -> &alloy::providers::RootProvider {
+        self.0.root()
+    }
+
+    fn fill_and_sign_transaction<'a, 'b>(
+        &'a self,
+        tx: TransactionRequest,
+    ) -> alloy::transports::BoxFuture<
+        'b,
+        alloy::transports::TransportResult<alloy::consensus::TxEnvelope>,
+    >
+    where
+        'a: 'b,
+    {
+        if self.2.swap(0, Ordering::Relaxed) == 1 {
+            let ledger = rusqlite::Connection::open(&self.1).unwrap();
+            let sql = "DELETE FROM identities WHERE step = 1";
+            assert_eq!(ledger.execute(sql, []).unwrap(), 1);
+        }
+        Box::pin(self.0.fill_and_sign_transaction(tx))
+    }
+}
+
 impl Onboarding {
     /// The wallet onboarded, its session K live, and a relayer on a database `name`.
     /// Blocks are mined only when asked.
@@ -120,6 +149,36 @@ impl Onboarding {
         let batch = batch.from(self._anvil.addresses()[0]);
         let sent = self.owner.send_transaction(batch);
         self.mined(sent.await.unwrap()).await;
+    }
+
+    /// A batch whose second step, setting a delay of 5 s, `r` tried and put off. Its
+    /// operation, queued again as it got ready, waits for the longest delay again.
+    async fn put_off(&self, r: &Rel) -> B256 {
+        let most = r.config().max_root_delay.as_secs();
+        self.aside(self.delaying(most as u32)).await;
+        self.executed_aside(IWebWallet::setRootDelayCall::new((most as u32,)))
+            .await;
+        let id = self.relayed(r, self.delaying(5)).await;
+        self.first_step(r, id).await;
+        self.mine_at(self.now().await + most - 1).await;
+        self.queued_again().await;
+        r.tick().await.unwrap();
+        let step = second(r.status(id).await.unwrap()).status;
+        assert!(matches!(step, Status::Queued), "{step:?}");
+        id
+    }
+
+    /// The operation that sets a delay of 5 s, cancelled and queued anew: not ready.
+    async fn queued_again(&self) {
+        self.aside(vec![self.cancelling(5)]).await;
+        self.aside(self.delaying(5)).await;
+    }
+
+    /// The call that cancels [`Self::delaying`]'s operation.
+    fn cancelling(&self, secs: u32) -> Execution {
+        let op = keccak256(IWebWallet::setRootDelayCall::new((secs,)).abi_encode());
+        let cancel = IWebWallet::cancelRootCall::new((op,));
+        call(self.wallet, U256::ZERO, cancel.abi_encode())
     }
 
     async fn mined(
@@ -724,30 +783,158 @@ async fn a_second_step_waits_for_a_base_fee_that_rose() {
 }
 
 /// An operation queued again meanwhile is ready later than its batch said: the second
-/// step waits, and executes it then.
+/// step is put off for 15 s, and executes it then. Once it is sent, its identity is busy.
 #[tokio::test]
 async fn an_operation_not_ready_on_chain_is_waited_for() {
-    let (o, path, r) = Onboarding::live("root-not-ready").await;
+    let lag = |c: &mut Config| c.receipt_lag_blocks = 2;
+    let (o, path, r) = Onboarding::live_with("root-not-ready", lag).await;
     o.aside(o.delaying(8)).await;
     o.executed_aside(IWebWallet::setRootDelayCall::new((8,)))
         .await;
     let id = o.relayed(&r, o.delaying(5)).await;
     o.first_step(&r, id).await;
     let ready_at = o.now().await + 8;
-    let op = keccak256(IWebWallet::setRootDelayCall::new((5,)).abi_encode());
-    let cancel = IWebWallet::cancelRootCall::new((op,)).abi_encode();
-    o.aside(vec![call(o.wallet, U256::ZERO, cancel)]).await;
-    o.aside(o.delaying(5)).await;
-    let again = o.now().await + 8;
-    for at in [ready_at, again - 1] {
+    o.queued_again().await;
+    let mut steps = vec![];
+    for at in [ready_at, ready_at + 14, ready_at + 15] {
         o.mine_at(at).await;
         r.tick().await.unwrap();
-        let step = second(r.status(id).await.unwrap()).status;
-        assert!(matches!(step, Status::Queued), "{step:?}");
+        steps.push(second(r.status(id).await.unwrap()).status);
     }
+    let waited = matches!(steps[..], [Status::Queued, Status::Queued, Status::Sent]);
+    assert!(waited, "{steps:?}");
+    let (_, next) = o.signed(&r, o.delaying(6), U256::from(CLAIMED / 100)).await;
+    let busy = r.relay(&next).await;
+    let named = matches!(busy, Err(Refusal::IdentityBusy { id: held }) if held == id);
+    assert!(named, "{busy:?}");
     let done = o.settled(&r, id, included).await;
     assert_eq!((done.tx_hashes.len(), o.delay().await), (1, 5));
     assert_eq!(debts(&path), U256::ZERO);
+}
+
+/// Steps that were put off go after the batches, however many wait: here 500, more than a
+/// tick has time to try.
+#[tokio::test]
+async fn waiting_steps_hold_up_no_batch() {
+    let (mut o, path, r) = Onboarding::live("root-many").await;
+    o.put_off(&r).await;
+    let ledger = rusqlite::Connection::open(&path).unwrap();
+    let copies = "CREATE TEMP TABLE one AS SELECT * FROM identities WHERE step = 1; \
+                  CREATE TEMP TABLE many AS WITH RECURSIVE n(i) AS \
+                  (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 499) \
+                  SELECT one.* FROM one, n; \
+                  UPDATE many SET id = randomblob(32), id_node = randomblob(32); \
+                  INSERT INTO identities SELECT * FROM many;";
+    ledger.execute_batch(copies).unwrap();
+    let (wallet, k) = (o.wallet, o.k.clone());
+    o.other_identity(1).await;
+    let batch = r.relay(&o.request_for(&o.onboarding()).await).await;
+    o.wallet = wallet;
+    o.k = k;
+    o.mine_at(o.now().await + 15).await;
+    o.queued_again().await;
+    r.tick().await.unwrap();
+    let status = r.status(batch.unwrap()).await.unwrap().status;
+    assert!(matches!(status, Status::Sent), "{status:?}");
+}
+
+/// A second step that was put off gives way to its identity's next batch, once its own
+/// batch is done, also after a restart: it is never sent. Its operation stays queued,
+/// for anyone to execute, unless that batch cancels it.
+#[tokio::test]
+async fn a_put_off_step_gives_way_to_its_identitys_next_batch() {
+    for (cancels, queues) in [(true, false), (false, true), (false, false)] {
+        let (o, path, r) = Onboarding::live("root-gives-way").await;
+        let id = o.put_off(&r).await;
+        o.past_lag(&r).await;
+        let start = o.relayer_nonce().await;
+        let next = match (cancels, queues) {
+            (true, _) => vec![o.cancelling(5)],
+            (_, true) => o.delaying(6),
+            _ => vec![],
+        };
+        let next = o.relayed(&r, next).await;
+        drop(r);
+        let r = o.restart(&path).await.unwrap();
+        assert!(r.status(id).await.is_err(), "not replaced");
+        o.first_step(&r, next).await;
+        o.mine_at(o.now().await + 40).await;
+        r.tick().await.unwrap();
+        if queues {
+            o.settled(&r, next, included).await;
+            assert_eq!(o.delay().await, 6);
+        }
+        o.mine(1).await;
+        let sent = o.relayer_nonce().await - start;
+        assert_eq!(sent, 1 + u64::from(queues), "{cancels} {queues}");
+        if !cancels {
+            o.executed_aside(IWebWallet::setRootDelayCall::new((5,)))
+                .await;
+        }
+        assert_eq!(debts(&path), U256::ZERO);
+    }
+}
+
+/// A second step that its identity's next batch replaces while it is checked is not sent,
+/// whether it ran or was refused, and takes no nonce.
+#[tokio::test]
+async fn a_step_replaced_while_it_is_checked_is_not_sent() {
+    for ready in [true, false] {
+        let (mut o, path, r) = Onboarding::live("root-replaced").await;
+        o.put_off(&r).await;
+        drop(r);
+        let armed = std::sync::Arc::new(AtomicUsize::new(0));
+        let replacing = Replacing(o.relayer.clone(), path.clone(), armed.clone());
+        let r = unlocked(async || {
+            let started = Relayer::start(replacing.clone(), o.config(), &path).await;
+            started.map_err(|e| e.to_string())
+        });
+        let r = r.await.unwrap();
+        let start = o.relayer_nonce().await;
+        o.mine_at(o.now().await + 15).await;
+        if !ready {
+            o.queued_again().await;
+        }
+        armed.store(1, Ordering::Relaxed);
+        r.tick().await.unwrap();
+        assert_eq!(armed.load(Ordering::Relaxed), 0, "not tried");
+        o.mine(1).await;
+        assert_eq!(o.relayer_nonce().await, start, "sent");
+        o.other_identity(1).await;
+        let next = r.relay(&o.request_for(&o.onboarding()).await).await;
+        o.settle(&r, next.unwrap(), included).await;
+        assert_eq!(o.relayer_nonce().await, start + 1);
+    }
+}
+
+/// A second step that no block takes in its inclusion window is cancelled, and not sent
+/// again. Its batch stays included and the relayer bears both, so the identity owes
+/// nothing; its operation stays queued, and its next batch gets a second step of its own.
+#[tokio::test]
+async fn a_second_step_not_mined_in_its_window_is_cancelled() {
+    let (o, path, r) = Onboarding::live("root-window").await;
+    let id = o.relayed(&r, o.delaying(5)).await;
+    o.first_step(&r, id).await;
+    let start = o.relayer_nonce().await;
+    o.mine(1).await;
+    r.tick().await.unwrap();
+    let step = second(r.status(id).await.unwrap()).status;
+    assert!(matches!(step, Status::Sent), "{step:?}");
+    o.owner.anvil_drop_all_transactions().await.unwrap();
+    let window = r.config().inclusion_window.as_secs();
+    o.mine_at(o.now().await + window).await;
+    let cancelled = |s: &Status| matches!(s, Status::Cancelled);
+    let step = o.settled(&r, id, cancelled).await;
+    assert_eq!(step.tx_hashes.len(), 2, "its send, then one cancel");
+    assert!(included(&r.status(id).await.unwrap().status));
+    o.past_lag(&r).await;
+    assert_eq!((o.relayer_nonce().await, o.delay().await), (start + 1, 0));
+    assert_eq!((debts(&path), failed_repays(&path)), (U256::ZERO, 0));
+    let next = o.relayed(&r, o.delaying(6)).await;
+    o.settled(&r, next, included).await;
+    assert_eq!(o.delay().await, 6);
+    o.executed_aside(IWebWallet::setRootDelayCall::new((5,)))
+        .await;
 }
 
 /// An operation has no deadline: a second step that an outage held for hours is tried
