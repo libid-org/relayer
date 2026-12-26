@@ -749,6 +749,9 @@ impl Ledger {
     /// Book `charge` for `id` in place of the one booked before: the old one's effect is
     /// taken back as the new one's is added. An unpaid charge holds its client's IP, and
     /// any other releases it. Without a charge the hold stays.
+    ///
+    /// Without a refund, or while it is not known, `id`'s second step is not to be sent:
+    /// one still queued is dropped. A batch that then repays queues it again.
     fn book(
         &self,
         db: &Connection,
@@ -765,6 +768,10 @@ impl Ledger {
         };
         let (old, owed, repay, node, client): (_, _, bool, _, Option<String>) =
             db.query_row(&sql, [&id[..]], row)?;
+        if charge.is_none_or(|c| c.refunded.is_zero()) {
+            let sql = "DELETE FROM identities WHERE id = ?1 AND status = 'queued'";
+            db.execute(sql, [&second(id)[..]])?;
+        }
         if old.is_none() && charge.is_none() {
             return Ok(());
         }

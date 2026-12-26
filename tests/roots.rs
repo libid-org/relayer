@@ -25,6 +25,16 @@ fn second(report: Report) -> Report {
     }
 }
 
+/// Leaves the ledger at `path` as a relayer does that stops between queueing a second
+/// step and recording its batch as landed. The batch's signed send.
+fn unrecorded(path: &Path) -> Vec<u8> {
+    let sql = "UPDATE identities SET status = 'sent', block = NULL, block_hash = NULL, \
+               reverted = NULL, (spent, refunded, loss, unpaid, unattributed) = \
+               (NULL, NULL, NULL, NULL, NULL) WHERE step = 0 RETURNING send";
+    let ledger = rusqlite::Connection::open(path).unwrap();
+    ledger.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
 /// Drops the second steps in the ledger at `.1`, once `.2` arms it, as a send is checked:
 /// what a next batch of theirs that is relayed then does to one that was put off.
 #[derive(Clone)]
@@ -529,11 +539,11 @@ async fn a_batch_that_does_not_repay_gets_no_second_step() {
 }
 
 /// A relayer restarted between the steps sends the second one once: when it stopped
-/// before it read the batch's receipt, with the step queued, and with it sent and then
-/// lost by the node.
+/// before it read the batch's receipt, with the step queued, with it sent and then lost
+/// by the node, and with it queued but the batch not recorded as landed.
 #[tokio::test]
 async fn a_restart_between_the_steps_sends_the_second_once() {
-    for stop in 0..3 {
+    for stop in 0..4 {
         let (o, path, r) = Onboarding::live("root-restart").await;
         let start = o.relayer_nonce().await;
         let id = o.relayed(&r, o.delaying(5)).await;
@@ -551,6 +561,9 @@ async fn a_restart_between_the_steps_sends_the_second_once() {
             o.owner.anvil_drop_transaction(sent.unwrap()).await.unwrap();
         }
         drop(r);
+        if stop == 3 {
+            unrecorded(&path);
+        }
         let r = o.restart(&path).await.unwrap();
         let done = o.settled(&r, id, included).await;
         assert_eq!(done.tx_hashes.len(), 1, "stopped at {stop}: {done:?}");
@@ -721,6 +734,98 @@ async fn a_reorg_of_both_steps_leaves_no_debt() {
     let status = r.status(id).await.unwrap().status;
     assert!(included(&status), "{status:?}");
     assert_eq!((debts(&path), failed_repays(&path)), (U256::ZERO, 0));
+}
+
+/// A reorg after which the batch reverts, also when no landing of it was recorded, is
+/// cancelled, or has a refund that does not read: its queued second step is not sent, though the wallet has its operation.
+#[tokio::test]
+async fn a_queued_step_goes_with_its_batchs_refund() {
+    for end in ["reverted", "unrecorded", "cancelled", "unread"] {
+        let (o, path, r) = Onboarding::live("root-reorg-unpaid").await;
+        let start = o.relayer_nonce().await;
+        let code = o.owner.get_code_at(o.wallet).await.unwrap();
+        let id = o.relayed(&r, o.delaying(5)).await;
+        let unpinned = o.owner.anvil_snapshot().await.unwrap();
+        o.mine(1).await;
+        r.tick().await.unwrap();
+        let unmined = o.owner.anvil_snapshot().await.unwrap();
+        o.mine(1).await;
+        r.tick().await.unwrap();
+        let queued = second(r.status(id).await.unwrap()).status;
+        assert!(matches!(queued, Status::Queued), "{queued:?}");
+
+        let to = if end == "unread" { unpinned } else { unmined };
+        assert!(o.owner.anvil_revert(to).await.unwrap());
+        o.owner.anvil_drop_all_transactions().await.unwrap();
+        if end == "cancelled" {
+            o.set_code(o.wallet, "5f5ffd").await; // reverts
+        }
+        if end == "unrecorded" {
+            let batch = unrecorded(&path);
+            let _ = o.owner.send_raw_transaction(&batch).await.unwrap();
+        } else {
+            r.tick().await.unwrap();
+        }
+        if matches!(end, "reverted" | "unrecorded") {
+            o.set_code(o.wallet, "5f5ffd").await;
+        }
+        o.mine_at(o.now().await + 10).await;
+        if end != "unread" {
+            o.owner.anvil_set_code(o.wallet, code).await.unwrap();
+            o.aside(o.delaying(5)).await; // the same operation
+            o.mine(1).await;
+        }
+        r.tick().await.unwrap();
+        let report = r.status(id).await.unwrap();
+        let as_told = match (end, &report.status, &report.root) {
+            ("cancelled", Status::Cancelled, Some(Root::Skipped)) => true,
+            ("unread", status, Some(Root::Waiting)) => included(status),
+            (_, Status::Included { reverted, .. }, Some(Root::Skipped)) => *reverted,
+            _ => false,
+        };
+        assert!(as_told, "{end}: {report:?}");
+
+        for _ in 0..3 {
+            o.mine_at(o.now().await + 15).await; // the pause of one put off
+            r.tick().await.unwrap();
+        }
+        assert_eq!(o.relayer_nonce().await, start + 1, "{end}: a step was sent");
+        let owed = match end {
+            "reverted" | "unrecorded" => o.costs(&report.tx_hashes).await,
+            _ => U256::ZERO,
+        };
+        assert_eq!(debts(&path), owed, "{end}");
+    }
+}
+
+/// A reorg that removes the second step alone, lost by the node too: the same
+/// transaction is sent again and charged once, and its batch stays included.
+#[tokio::test]
+async fn a_second_step_a_reorg_removed_is_sent_again() {
+    let (o, path, r) = Onboarding::live("root-reorg-step").await;
+    let start = o.relayer_nonce().await;
+    let id = o.relayed(&r, o.delaying(5)).await;
+    o.first_step(&r, id).await;
+    o.mine(1).await;
+    r.tick().await.unwrap();
+    let snapshot = o.owner.anvil_snapshot().await.unwrap();
+    let first = o.settled(&r, id, included).await;
+    assert!(o.owner.anvil_revert(snapshot).await.unwrap());
+    o.owner.anvil_drop_all_transactions().await.unwrap();
+    r.tick().await.unwrap();
+    let report = r.status(id).await.unwrap();
+    let (batch, mut sent) = (included(&report.status), report.tx_hashes.clone());
+    let step = second(report).status;
+    assert!(batch && matches!(step, Status::Sent), "{step:?}");
+    let again = o.settled(&r, id, included).await;
+    assert_eq!(again.tx_hashes, first.tx_hashes);
+    assert_eq!(o.relayer_nonce().await, start + 2);
+    assert_eq!((o.delay().await, debts(&path)), (5, U256::ZERO));
+    sent.extend(again.tx_hashes);
+    let ledger = rusqlite::Connection::open(&path).unwrap();
+    let spent = ledger.query_row("SELECT spent FROM ledger", [], |r| r.get(0));
+    let spent = U256::from_be_slice(&spent.unwrap() as &Vec<u8>);
+    assert_eq!(spent, o.costs(&sent).await);
 }
 
 /// The refund's fee cap is the second step's too, whatever the base fee does meanwhile:
