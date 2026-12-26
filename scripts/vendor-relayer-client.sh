@@ -4,11 +4,12 @@
 # Its @libid/contracts is the one scripts/vendor-contracts-ts.sh links.
 #
 #   scripts/vendor-contracts-ts.sh
-#   scripts/vendor-relayer-client.sh
+#   scripts/vendor-relayer-client.sh           # from GitHub
+#   scripts/vendor-relayer-client.sh <clone>   # from a libID clone that has it
 #   pnpm -C ts install
 set -euo pipefail
 
-LIBID_REV=1913316e3cdf8d96da58c41b08f4d0c6feda6819
+LIBID_REV=b6af77883f1a6314fae43ab167bf8efc4ec63acd
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET="$ROOT/ts/vendor/relayer-client"
@@ -19,10 +20,12 @@ fi
 
 FETCH="$(mktemp -d)"
 trap 'rm -rf "$FETCH"' EXIT
-curl -fsSL "https://codeload.github.com/libid-org/libID/tar.gz/$LIBID_REV" |
-    tar -xz -C "$FETCH" --strip-components=4 \
-        "libID-$LIBID_REV/ts/packages/relayer-client/src" \
-        "libID-$LIBID_REV/ts/packages/relayer-client/test"
+PATHS=(ts/packages/relayer-client/src ts/packages/relayer-client/test)
+if [[ $# -eq 1 ]]; then
+    git -C "$1" archive --format=tar.gz --prefix="libID-$LIBID_REV/" "$LIBID_REV" "${PATHS[@]}"
+else
+    curl -fsSL "https://codeload.github.com/libid-org/libID/tar.gz/$LIBID_REV"
+fi | tar -xz -C "$FETCH" --strip-components=4 "${PATHS[@]/#/libID-$LIBID_REV/}"
 # The source itself, not its dist/: tsc and vitest read it as they read the tests.
 cat > "$FETCH/package.json" <<'JSON'
 { "name": "@libid/relayer-client", "type": "module", "exports": { ".": "./src/index.ts" } }

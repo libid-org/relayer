@@ -80,7 +80,7 @@ jobs:
       - name: Tests
         run: cargo test --locked
 
-  # Onboardings through compose.yaml's stack, over HTTP: the Rust test's, and
+  # Logins through compose.yaml's stack, over HTTP: the Rust test's, and
   # the TypeScript client's (ts/), at the libID commit that
   # scripts/vendor-relayer-client.sh pins. The Rust test compiles the
   # contracts crate, so it vendors like the `rust` job.
@@ -154,10 +154,10 @@ jobs:
       - name: Bring up the stack
         run: docker compose up -d --wait --build
 
-      - name: Onboard through the stack
+      - name: Log in through the stack
         run: cargo test --locked --test e2e -- --ignored --nocapture
 
-      - name: Onboard through the client
+      - name: Connect through the client
         run: pnpm -C ts test:e2e
 
       - name: Logs

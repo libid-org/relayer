@@ -9,7 +9,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run --dir vendor/relayer-client/src",
-    "test:e2e": "vitest run --dir test",
+    "test:e2e": "vitest run --dir test --reporter=verbose",
     "test:fork": "vitest run --dir vendor/relayer-client/test fork",
     "lint": "biome lint .",
     "fmt": "biome format --write .",
