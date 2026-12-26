@@ -183,6 +183,11 @@ pub(crate) fn floor(input: &[u8]) -> u64 {
     21_000 + 10 * (zeros + 4 * (input.len() as u64 - zeros))
 }
 
+/// The intrinsic gas of a transaction whose [`floor`] is `floor`: 21000 and 4 a token.
+pub(crate) fn unfloored(floor: u64) -> u64 {
+    21_000 + (floor - 21_000) / 10 * ZERO_BYTE
+}
+
 /// The calldata gas of `bytes` (EIP-2028).
 pub(crate) fn calldata_gas(bytes: &[u8]) -> u64 {
     let zeros = bytes.iter().filter(|&&b| b == 0).count() as u64;

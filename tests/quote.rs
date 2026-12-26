@@ -132,10 +132,21 @@ impl Onboarding {
         keys: &'a [PrivateKeySigner],
         links: Vec<Execution>,
     ) -> Batch<'a> {
-        let logins = accounts.iter().zip(keys).zip(0x20..);
-        let logins = logins.map(|(((p, version, _), key), n)| {
-            self.login_of((*p, *version), &key_of(key), n)
-        });
+        let added: Vec<_> = keys.iter().map(key_of).collect();
+        self.logging_in(accounts, &added, keys, links)
+    }
+
+    /// [`Self::signing_in_with`], the logins adding `added`.
+    fn logging_in<'a>(
+        &self,
+        accounts: &[Account],
+        added: &[Bytes],
+        keys: &'a [PrivateKeySigner],
+        links: Vec<Execution>,
+    ) -> Batch<'a> {
+        let logins = accounts.iter().zip(added).zip(0x20..);
+        let logins = logins
+            .map(|(((p, version, _), key), n)| self.login_of((*p, *version), key, n));
         let mut calls: Vec<_> = logins.chain(links).collect();
         let value = self.value * U256::from(calls.len());
         calls.push(self.repay(value + U256::from(CLAIMED / 100)));
@@ -455,10 +466,10 @@ async fn session_batches_are_quoted_within_the_gas_margin() {
     );
 }
 
-/// A batch whose cuts anvil bills at their EIP-7623 calldata floor is quoted the whole
-/// run's gas as `callGas`: the cuts' differences would show the floor, not execution.
+/// A batch whose cuts anvil bills at their EIP-7623 calldata floor, which hides what they
+/// execute, is quoted less than the whole run for each call, and lands at its quote.
 #[tokio::test]
-async fn cuts_at_their_calldata_floor_are_quoted_the_whole_run() {
+async fn a_batch_with_cuts_at_their_calldata_floor_lands_at_its_quote() {
     let o = Onboarding::new(true).await;
     o.land(&o.sign(&o.onboarding()).await, o.value).await;
     let wide = call(Address::repeat_byte(0x55), U256::ZERO, vec![0xff; 40_000]);
@@ -483,7 +494,9 @@ async fn cuts_at_their_calldata_floor_are_quoted_the_whole_run() {
     // The floor of the wide call's bytes and of at most 2000 more.
     let floor = 21_000 + 40 * 40_000;
     assert!((floor..floor + 80_000).contains(&run), "{run}");
-    assert_eq!(q.call_gas, vec![run; b.0.len()]);
+    assert!(q.call_gas.iter().all(|&g| g < run), "{q:?} of {run}");
+    let data = o.authorize(&b, Some(&q.call_gas)).await;
+    o.send(&o.request_at(&data, q.gas_limit).await).await;
 }
 
 /// Floors far beyond the run's margin, on the create path and then on the wallet it
@@ -947,6 +960,40 @@ async fn a_sign_in_has_room_for_its_wallets_threshold_of_logins_and_one_more() {
             }
         }
     }
+}
+
+/// A new device's passkeys, whose long signatures hold the first cuts of the batch at
+/// their calldata floor, are quoted call by call: beside the same logins of address
+/// keys, only the longer signatures and their checks.
+#[tokio::test]
+async fn a_sign_in_of_passkeys_is_priced_call_by_call() {
+    let o = Onboarding::new(true).await;
+    o.land(&o.sign(&o.onboarding()).await, o.value).await;
+    let accounts = o.every_platform().await;
+    o.raise_threshold(&accounts, 4).await;
+    let keys: Vec<_> = (0..4).map(|_| PrivateKeySigner::random()).collect();
+    let b = o.signing_in_with(&accounts, &keys, vec![]);
+    let addresses = o.quote_with(&o.config(), &b).await;
+    let passkeys = (1..=4).map(|n| Bytes::from([n; 64])).collect::<Vec<_>>();
+    let b = o.logging_in(&accounts, &passkeys, &keys, vec![]);
+    let data = o.authorize(&b, None).await;
+    let (message, mut signed) = ExecuteMessage::from_authorized_data(&data).unwrap();
+    for (s, key) in signed.signatures.iter_mut().zip(&passkeys) {
+        (s.key, s.signature) = (key.clone(), vec![1; 700].into());
+    }
+    let draft = Draft {
+        wallet: o.wallet,
+        create: None,
+        data: message.authorized_data(signed),
+    };
+    let q = draft
+        .quote_with(&o.relayer, &o.config(), owing_nothing)
+        .await;
+    let q = q.unwrap();
+    // 635 bytes more of each signature at a token's 40 gas and a WebAuthn check, 45k, and
+    // the new session's longer key, 70k.
+    let most = addresses.gas_limit + 4 * (45_000 + 70_000);
+    assert!(q.gas_limit <= most, "{q:?}, over {most}");
 }
 
 /// Only a live session's link to its own wallet has that room: another contract's
