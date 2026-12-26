@@ -38,6 +38,7 @@ use crate::{
         outer,
         refunds,
         reverted,
+        second_step,
         target,
         under_max,
         under_max_value,
@@ -79,14 +80,17 @@ pub struct Quote {
     pub call_gas: Vec<u64>,
     /// The gas limit the refund is priced for.
     pub gas_limit: u64,
+    /// The gas limit of the second step the refund is priced for too, 0 without one:
+    /// `executeRoot` of the operation the batch queues.
+    pub root_gas: u64,
     /// The fee cap the refund is priced at: the floor, the base fee grown by its most
     /// until `valid_until` and over the inclusion window, plus the tip, but no more than
     /// a send's cap, M × the base fee grown until `valid_until`, unless that is under
     /// the floor.
     pub max_fee_per_gas: u128,
-    /// The L1 fee bound with its margin.
+    /// The L1 fee bound with its margin, of both steps.
     pub l1_fee_bound: U256,
-    /// `gas_limit × max_fee_per_gas + l1_fee_bound`.
+    /// `(gas_limit + root_gas) × max_fee_per_gas + l1_fee_bound`.
     pub min_refund: U256,
     /// `fee_percent` of `min_refund` while the ledger's losses exceed its repayments.
     pub surcharge: U256,
@@ -119,15 +123,16 @@ impl Draft {
             let value = message.value;
             let target = target(provider, config, wallet, create, &self.data, value);
             let parts = (&message, &authorization, &executions[..]);
-            let (call, kind, identity) = tokio::join!(
+            let (call, kind, identity, second) = tokio::join!(
                 target,
                 kind(provider, config, wallet, parts),
-                genesis(provider, wallet, create)
+                genesis(provider, wallet, create),
+                second_step(provider, config, wallet, &executions)
             );
             let call = call?;
-            Ok((call, kind?, identity?))
+            Ok((call, kind?, identity?, second?))
         };
-        let ((call, kind, identity), header, tip) = tokio::try_join!(
+        let ((call, kind, identity, second), header, tip) = tokio::try_join!(
             target,
             gas::latest(provider),
             gas::tip(provider, config.tip_percentile),
@@ -140,7 +145,7 @@ impl Draft {
             gas::simulate(provider, &call, late),
             cuts(provider, config, (wallet, create), parts, &executions, late),
         );
-        let sim = sim?;
+        let (sim, cuts) = (sim?, cuts?);
         // Every call ran; only the dummy signatures failed.
         let unsigned = sim.return_data[..] == IWebWallet::ExecutionNotSigned::SELECTOR;
         if !sim.status && !unsigned {
@@ -162,16 +167,18 @@ impl Draft {
         let floor = gas::grown(config, &header, growth)?;
         let grown = gas::grown(config, &header, config.quote_validity)?;
         let cap = grown.saturating_mul(config.max_fee_percent.into()) / 100;
-        let max_fee_per_gas = (floor + tip).min(cap).max(floor);
+        let max_fee_per_gas = floor.saturating_add(tip).min(cap).max(floor);
         let latest = BlockId::latest();
         let l1 = gas::l1_fee_bound(provider, config, &call, gas_limit, latest);
-        let l1_fee_bound = l1.await?;
-        let min_refund = gas::cost(gas_limit, max_fee_per_gas, l1_fee_bound);
+        let (root_gas, root_l1) = second;
+        let l1_fee_bound = l1.await? + root_l1;
+        let min_refund = gas::cost(gas_limit + root_gas, max_fee_per_gas, l1_fee_bound);
         let terms = terms(identity).map_err(Refusal::Node)?;
         terms.admit(kind)?;
         Ok(Quote {
             call_gas,
             gas_limit,
+            root_gas,
             max_fee_per_gas,
             l1_fee_bound,
             min_refund,
@@ -258,6 +265,46 @@ mod tests {
         // The draft already carries the array's offset, length and one word a call.
         assert_eq!(priced(&[0, 0]), base);
         assert_eq!(priced(&[0x01_0000, 0xff]), base + 4 * NONZERO_BYTE);
+    }
+
+    /// The draft's run stops at its first signature, a passkey's not fully checked.
+    #[test]
+    fn a_passkey_that_signs_first_costs_its_check() {
+        let message = ExecuteMessage::default();
+        let priced = |key: usize| {
+            let authorization = ExecuteAuthorization {
+                signatures: vec![SessionSignature {
+                    key: vec![1; key].into(),
+                    signature: Bytes::from([1; 65]),
+                }],
+                ..Default::default()
+            };
+            let refunds = [U256::from(1)].into_iter();
+            unmeasured(&message, &authorization, refunds, &[])
+        };
+        let passkey = WalletGas::vendored().verify(KeyKind::WebAuthn);
+        assert_eq!(priced(64), priced(20) + passkey);
+    }
+
+    #[test]
+    fn a_refund_drafted_at_zero_costs_a_value_transfer() {
+        let message = ExecuteMessage::default();
+        let signature = |n| SessionSignature {
+            key: Bytes::from([n; 20]),
+            signature: Bytes::from([n; 65]),
+        };
+        let authorization = ExecuteAuthorization {
+            signatures: vec![signature(1), signature(2)],
+            ..Default::default()
+        };
+        let refunds = [U256::ZERO].into_iter();
+        let costs = WalletGas::vendored();
+        let base = costs.verify_tail()
+            + costs.verify(KeyKind::Ecdsa)
+            + gas::fillable(&message, &authorization, refunds.clone());
+        // `CALL` charges 9000 for a nonzero value.
+        let priced = unmeasured(&message, &authorization, refunds, &[]);
+        assert_eq!(priced, base + 9_000);
     }
 
     #[test]

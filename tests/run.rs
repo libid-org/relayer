@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+use alloy::rpc::types::simulate::SimBlock;
 use relayer::{
     config::FeeParams,
     settings::Settings,
@@ -85,15 +86,28 @@ fn the_example_loads_with_its_overrides() {
         .contains("sponsor_onboarding is true on chain 1"));
     assert!(s.db.ends_with("relayer.db") && s.db.is_absolute());
     assert_eq!(s.config.max_value, None);
-    let unset = load(&EXAMPLE.replace("tick_timeout = \"30s\"", ""), &|_| None);
-    assert_eq!(unset.unwrap().config.tick_timeout, Duration::from_secs(30));
     let waits = load(
         &EXAMPLE.replace("queue_wait = \"60s\"", "queue_wait = \"90s\""),
         &|_| None,
     );
     assert_eq!(waits.unwrap().config.queue_wait, Duration::from_secs(90));
-    let unset = load(&EXAMPLE.replace("queue_wait = \"60s\"", ""), &|_| None);
-    assert_eq!(unset.unwrap().config.queue_wait, Duration::from_secs(60));
+    // Each optional key the example sets is at its default.
+    let defaults = [
+        "queue_wait = \"60s\"",
+        "fee_percent = 10",
+        "tick_timeout = \"30s\"",
+        "per_node_gas = \"2M/1h,15M/24h\"",
+        "session_gas_limit = 1000000",
+        "repay_gas_limit = 300000",
+        "loss_hold = \"24h\"",
+    ];
+    let unset = defaults.iter().fold(EXAMPLE.to_string(), |text, line| {
+        assert!(text.contains(&format!("\n{line}\n")), "{line}");
+        text.replace(&format!("\n{line}\n"), "\n")
+    });
+    let (unset, set) = (load(&unset, &|_| None), load(EXAMPLE, &|_| None));
+    let (unset, set) = (unset.unwrap().config, set.unwrap().config);
+    assert_eq!(format!("{unset:?}"), format!("{set:?}"));
     let capped = EXAMPLE.replace("# max_value", "max_value");
     let max = load(&capped, &|_| None).unwrap().config.max_value;
     assert_eq!(max, Some(U256::from(10u64.pow(16))));
@@ -122,7 +136,7 @@ fn settings_it_cannot_run_with_are_refused() {
         move |n: &str| (n == name).then(|| value.to_owned())
     };
     #[rustfmt::skip]
-    let rows: [(&str, &str, &str, &str); 22] = [
+    let rows: [(&str, &str, &str, &str); 32] = [
         ("poll_interval = \"1s\"", "poll_interval = \"0s\"", "", "poll_interval"),
         ("concurrency_limit = 64", "concurrency_limit = 0", "", "concurrency_limit"),
         ("request_timeout = \"30s\"", "request_timeout = \"0s\"", "", "request_timeout"),
@@ -132,17 +146,27 @@ fn settings_it_cannot_run_with_are_refused() {
         ("tip_percentile = 75.0", "tip_percentile = nan", "", "tip_percentile"),
         ("", "", "RELAYER_PORT", "RELAYER_PORT 9090 is [http] metrics_port"),
         ("", "", "RELAYER_SIGNER", "RELAYER_SIGNER is empty"),
+        ("", "", "RELAYER_RPC_URL", "RELAYER_RPC_URL is empty"),
+        ("rpc_url = \"https://sepolia.base.org\"", "rpc_url = \"\"", "", "[chain] rpc_url is empty"),
+        ("node_error_ticks = 5", "node_error_ticks = 0", "", "node_error_ticks is 0"),
+        ("loss_hold = \"24h\"", "loss_hold = \"500ms\"", "", "loss_hold 500ms is not whole seconds"),
+        ("inclusion_window = \"10s\"", "inclusion_window = \"10500ms\"", "", "inclusion_window 10.5s is not whole seconds"),
+        ("# signer = \"alias/libid-relayer\"", "signer = \"\"", "", "[key] signer is empty"),
         ("tip_percentile = 75.0", "tip_percentile = 90.0", "", ""),
         ("max_gas_limit = 8000000", "max_gas_limit = 16777217", "", "max_gas_limit"),
         ("max_gas_limit = 8000000", "max_gas_limit = 16777216", "", ""),
         ("l1_margin_percent = 130", "l1_margin_percent = 99", "", "l1_margin"),
         ("receipt_lag_blocks = 50", "receipt_lag_blocks = 0", "", "receipt_lag_blocks"),
+        ("fee_params = \"header\"", "fee_params = { fixed = { denominator = 0, elasticity = 2, min_base_fee = 0 } }", "", "fixed denominator 0"),
         ("session_gas_limit = 1000000", "session_gas_limit = 2000001", "", "session_gas_limit 2000001 is over per_node_gas's"),
         ("repay_gas_limit = 300000", "repay_gas_limit = 2000001", "", "repay_gas_limit 2000001 is over per_node_gas's"),
         ("max_gas_limit = 8000000", "max_gas_limit = 900000", "", "session_gas_limit 1000000 is over max_gas_limit"),
         ("# per_ip = true\n# per_ip_gas = \"20M/1h,100M/24h\"", "per_ip = true\nper_ip_gas = \"5M/1h\"", "", "max_gas_limit 8000000 is over per_ip_gas's"),
         ("session_gas_limit = 1000000", "session_gas_limit = 0", "", "session_gas_limit is 0"),
         ("repay_gas_limit = 300000", "repay_gas_limit = 0", "", "repay_gas_limit is 0"),
+        ("login_gas = 1800000", "login_gas = 0", "", "login_gas is 0"),
+        ("login_gas = 1800000", "login_gas = 8000001", "", ""),
+        ("max_root_delay = \"10s\"", "max_root_delay = \"1500ms\"", "", "max_root_delay 1.5s is not whole seconds"),
         ("per_node_gas = \"2M/1h,15M/24h\"", "per_node_gas = \"2M\"", "", "<limit>/<window>"),
         ("# per_ip_gas", "per_ip_gas", "", "per_ip is off"),
     ];
@@ -236,6 +260,45 @@ async fn each_startup_check_refuses_or_warns_with_its_hint() {
     };
     let none = check(&o.relayer, &capped, o.relayer_address).await.unwrap();
     assert!(none.is_empty(), "{none:?}");
+    let timed =
+        |b: &SimBlock| b.block_overrides.as_ref().is_some_and(|o| o.time.is_some());
+    let lacking: [(Refuses, &str); 3] = [
+        (|_| true, "eth_simulateV1"),
+        (|b| b.calls.len() > 1, "two calls in a simulated block"),
+        (timed, "a simulated block's time"),
+    ];
+    for (refuses, lacking) in lacking {
+        let unsimulating = Unsimulating(o.relayer.clone(), refuses);
+        let e = check(&unsimulating, &capped, o.relayer_address).await;
+        let e = e.expect_err(&format!("started on a node without {lacking}"));
+        assert!(e.to_string().contains("eth_simulateV1"), "{e}");
+    }
+}
+
+/// Which simulated blocks a node refuses.
+type Refuses = fn(&SimBlock) -> bool;
+
+/// A node that answers `eth_simulateV1` with an error response when it refuses a block.
+struct Unsimulating(DynProvider, Refuses);
+
+impl Provider for Unsimulating {
+    fn root(&self) -> &alloy::providers::RootProvider {
+        self.0.root()
+    }
+
+    fn simulate<'req>(
+        &self,
+        payload: &'req alloy::rpc::types::simulate::SimulatePayload,
+    ) -> alloy::providers::RpcWithBlock<
+        &'req alloy::rpc::types::simulate::SimulatePayload,
+        Vec<alloy::rpc::types::simulate::SimulatedBlock<alloy::rpc::types::Block>>,
+    > {
+        if !payload.block_state_calls.iter().any(self.1) {
+            return self.0.simulate(payload);
+        }
+        // A method anvil lacks: its error response.
+        self.0.client().request("eth_simulateV0", payload).into()
+    }
 }
 
 /// A binary's exit: its file, its environment, its arguments and its hint; none when
@@ -303,6 +366,9 @@ async fn run_serves_from_a_file_and_no_output_carries_a_secret() {
     let relayer = |config: &Path, env: &[(&str, &str)], args: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_relayer"));
         command.arg("--config").arg(config).args(args);
+        for var in ["RELAYER_RPC_URL", "RELAYER_SIGNER", "RELAYER_PORT"] {
+            command.env_remove(var); // the file's, unless a row sets one
+        }
         command.env("RUST_LOG", "trace").envs(env.iter().copied());
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         command

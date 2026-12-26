@@ -26,7 +26,9 @@ use crate::{
         FeeParams,
         L1Fee,
         FEE_PERCENT,
+        LOGIN_GAS,
         LOSS_HOLD,
+        MAX_ROOT_DELAY,
         PER_IP_GAS,
         PER_NODE_GAS,
         QUEUE_WAIT,
@@ -49,9 +51,9 @@ pub struct Settings {
     pub signer: Option<String>,
     /// The SQLite ledger.
     pub db: PathBuf,
-    /// The API's port, on every interface.
+    /// The API's port, on every IPv4 interface.
     pub port: u16,
-    /// The port of `/metrics`, on every interface.
+    /// The port of `/metrics`, on every IPv4 interface.
     pub metrics_port: u16,
     /// What bounds the API's requests.
     pub limits: Limits,
@@ -147,6 +149,14 @@ fn repay_gas_limit() -> u64 {
     REPAY_GAS_LIMIT
 }
 
+fn login_gas() -> u64 {
+    LOGIN_GAS
+}
+
+fn max_root_delay() -> Duration {
+    MAX_ROOT_DELAY
+}
+
 fn per_node_gas() -> WindowLimits {
     PER_NODE_GAS.parse().expect("a window spec")
 }
@@ -191,6 +201,10 @@ struct Limit {
     #[serde(default = "repay_gas_limit")]
     repay_gas_limit: u64,
     sponsor_onboarding: Option<bool>,
+    #[serde(default = "login_gas")]
+    login_gas: u64,
+    #[serde(default = "max_root_delay", with = "humantime_serde")]
+    max_root_delay: Duration,
     max_gas_limit: u64,
     #[serde(default)]
     max_value: Option<U256>,
@@ -257,6 +271,7 @@ impl Settings {
             (http.concurrency_limit == 0, "[http] concurrency_limit"),
             (limits.session_gas_limit == 0, "[limits] session_gas_limit"),
             (limits.repay_gas_limit == 0, "[limits] repay_gas_limit"),
+            (limits.login_gas == 0, "[limits] login_gas"),
         ];
         if let Some((_, name)) = zero.iter().find(|(zero, _)| *zero) {
             return Err(format!("{name} is 0: set it above 0").into());
@@ -272,10 +287,27 @@ impl Settings {
             let default = || PER_IP_GAS.parse().expect("a window spec");
             limits.per_ip_gas.unwrap_or_else(default)
         });
+        let rpc_url = env("RELAYER_RPC_URL");
+        if rpc_url.as_deref() == Some("") {
+            return Err(
+                "RELAYER_RPC_URL is empty: set it, or unset it for [chain] rpc_url"
+                    .into(),
+            );
+        }
+        if chain.rpc_url.as_deref() == Some("") {
+            return Err(
+                "[chain] rpc_url is empty: set it, or drop it for RELAYER_RPC_URL".into(),
+            );
+        }
         let signer = env("RELAYER_SIGNER");
         if signer.as_deref() == Some("") {
             return Err(
                 "RELAYER_SIGNER is empty: set it, or unset it for [key] signer".into(),
+            );
+        }
+        if key.signer.as_deref() == Some("") {
+            return Err(
+                "[key] signer is empty: set it, or drop it for RELAYER_SIGNER".into(),
             );
         }
         let config = Config {
@@ -305,12 +337,14 @@ impl Settings {
             session_gas_limit: limits.session_gas_limit,
             repay_gas_limit: limits.repay_gas_limit,
             sponsor_onboarding: limits.sponsor_onboarding.unwrap_or(chain.chain_id != 1),
+            login_gas: limits.login_gas,
+            max_root_delay: limits.max_root_delay,
             tick_timeout: state.tick_timeout,
         };
         config.validate()?;
         Ok(Self {
             config,
-            rpc_url: env("RELAYER_RPC_URL").or(chain.rpc_url),
+            rpc_url: rpc_url.or(chain.rpc_url),
             signer: signer.or(key.signer),
             db: base.join(state.db),
             port,

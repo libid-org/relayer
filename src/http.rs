@@ -90,14 +90,18 @@ use tower_http::{
 
 use crate::{
     check::{
+        Kind,
         Refusal,
         Request,
+        LOGINS,
     },
     gas,
     quote::Draft,
     relay::{
         Error,
         Relayer,
+        Report,
+        Root,
         Status,
         Stop,
     },
@@ -167,8 +171,9 @@ impl<P: Provider + 'static> Service<P> {
 
     /// Whether a tick succeeded, and how long ago, or since start.
     fn since_tick(&self) -> (bool, Duration) {
-        let last = Duration::from_millis(self.last_tick.load(Relaxed).saturating_sub(1));
-        (last > Duration::ZERO, self.started.elapsed() - last)
+        let stored = self.last_tick.load(Relaxed);
+        let last = Duration::from_millis(stored.saturating_sub(1));
+        (stored > 0, self.started.elapsed() - last)
     }
 
     fn refused(&self, refusal: Refusal) -> Response {
@@ -286,6 +291,9 @@ async fn config<P: Provider + 'static>(State(s): S<P>) -> Answer {
         "maxGasLimit": c.max_gas_limit,
         "sessionGasLimit": c.session_gas_limit,
         "repayGasLimit": c.repay_gas_limit,
+        "loginGas": c.login_gas,
+        "maxLogins": LOGINS,
+        "signInGasLimit": Kind::SignIn(1).max_gas(c),
         "maxTransactionBytes": gas::MAX_TX_BYTES,
         "maxValue": c.max_value.map(|v| v.to_string()),
         "maxFeePercent": c.max_fee_percent,
@@ -295,6 +303,7 @@ async fn config<P: Provider + 'static>(State(s): S<P>) -> Answer {
         "inclusionWindowSeconds": c.inclusion_window.as_secs(),
         "quoteValiditySeconds": c.quote_validity.as_secs(),
         "queueWaitSeconds": c.queue_wait.as_secs(),
+        "maxRootDelaySeconds": c.max_root_delay.as_secs(),
     }))
     .into_response())
 }
@@ -309,6 +318,7 @@ async fn quote<P: Provider + 'static>(State(s): S<P>, body: Bytes) -> Answer {
         "relayer": r.config().relayer,
         "callGas": q.call_gas,
         "gasLimit": q.gas_limit,
+        "rootGasLimit": q.root_gas,
         "maxFeePerGas": q.max_fee_per_gas.to_string(),
         "l1FeeBound": q.l1_fee_bound.to_string(),
         "minRefund": q.min_refund.to_string(),
@@ -336,15 +346,15 @@ async fn relay<P: Provider + 'static>(
     };
     let request = parse::<Request>(&body)?;
     let submitted = s.relayer.submit(&request, client).await;
-    let (id, status) = submitted.map_err(|refusal| s.refused(refusal))?;
-    let body = json!({"id": id, "status": status});
+    let (id, state) = submitted.map_err(|refusal| s.refused(refusal))?;
+    let body = json!({"id": id, "status": state.text()});
     Ok((C::ACCEPTED, Json(body)).into_response())
 }
 
 async fn status<P: Provider + 'static>(State(s): S<P>, Path(id): Path<String>) -> Answer {
     let id = id.parse::<B256>();
     let id = id.map_err(|_| error(C::BAD_REQUEST, "BadRequest", "an id is 32 bytes"))?;
-    let report = s
+    let mut report = s
         .relayer
         .status(id)
         .await
@@ -357,6 +367,18 @@ async fn status<P: Provider + 'static>(State(s): S<P>, Path(id): Path<String>) -
                 error(C::SERVICE_UNAVAILABLE, "Ledger", "the ledger failed")
             }
         })?;
+    let root = report.root.take().map(|root| match root {
+        Root::Waiting => json!({ "status": "waiting" }),
+        Root::Skipped => json!({ "status": "skipped" }),
+        Root::Step(step) => reported(*step),
+    });
+    let mut body = reported(report);
+    body["root"] = root.into();
+    Ok(Json(body).into_response())
+}
+
+/// One step's status, its transactions, and its block or its error.
+fn reported(report: Report) -> Value {
     let mut body = json!({ "txHashes": report.tx_hashes });
     body["status"] = match report.status {
         Status::Queued => "queued".into(),
@@ -371,7 +393,7 @@ async fn status<P: Provider + 'static>(State(s): S<P>, Path(id): Path<String>) -
             "failed".into()
         }
     };
-    Ok(Json(body).into_response())
+    body
 }
 
 async fn health<P: Provider + 'static>(State(s): S<P>) -> Response {
@@ -444,12 +466,13 @@ fn described(refusal: &Refusal) -> (C, Value) {
         RefundMissing => (C::BAD_REQUEST, "no top-level Execution(relayer, R, \"\")"),
         SignInMissing => (
             C::BAD_REQUEST,
-            "the batch carries no sign-in and is not signed by live sessions alone",
+            "the batch carries no sign-in and is not signed by few enough live sessions alone",
         ),
         OnboardingUnsponsored => (C::BAD_REQUEST, "onboarding is not sponsored here"),
         RefundTooLow { .. } => (C::BAD_REQUEST, "sign a refund of at least `required`"),
         GasLimitTooLow { .. } => (C::BAD_REQUEST, "quote again for `required` gas"),
         GasLimitTooHigh { .. } => (C::BAD_REQUEST, "the batch needs over `max` gas"),
+        TooManyLogins { .. } => (C::BAD_REQUEST, "the batch carries over `max` logins"),
         TooLarge { .. } => (C::BAD_REQUEST, "the transaction is over `max` bytes"),
         ValueTooHigh { .. } => (C::BAD_REQUEST, "the batch's value is over `max` wei"),
         UnknownWallet => (C::BAD_REQUEST, "the contracts do not vouch for the wallet"),
@@ -476,7 +499,11 @@ fn described(refusal: &Refusal) -> (C, Value) {
             C::TOO_MANY_REQUESTS,
             "a batch from this IP did not repay: held until `until`",
         ),
-        RelayerUnderfunded { .. } | Paused => (C::SERVICE_UNAVAILABLE, "sending paused"),
+        RelayerUnderfunded { .. } => (
+            C::SERVICE_UNAVAILABLE,
+            "the relayer's `balance` did not cover the send's `required`",
+        ),
+        Paused => (C::SERVICE_UNAVAILABLE, "sending paused"),
         Node(_) => (C::SERVICE_UNAVAILABLE, "the node could not answer"),
     };
     let mut body = json!({"name": refusal.name(), "message": message});
@@ -485,10 +512,14 @@ fn described(refusal: &Refusal) -> (C, Value) {
         RefundTooLow { refund, required } => {
             json!({"refund": wei(refund), "required": wei(required)})
         }
-        GasLimitTooLow { required } => json!({ "required": required }),
-        GasLimitTooHigh { max } | TooLarge { max } | DeadlineTooFar { max } => {
-            json!({ "max": max })
+        RelayerUnderfunded { balance, required } => {
+            json!({"balance": wei(balance), "required": wei(required)})
         }
+        GasLimitTooLow { required } => json!({ "required": required }),
+        GasLimitTooHigh { max }
+        | TooManyLogins { max }
+        | TooLarge { max }
+        | DeadlineTooFar { max } => json!({ "max": max }),
         ValueTooHigh { max } => json!({ "max": wei(max) }),
         DebtOwed { debt } => json!({ "debt": wei(debt) }),
         UnsupportedRelease { version } => json!({ "version": version }),

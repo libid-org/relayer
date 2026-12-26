@@ -17,6 +17,7 @@ use alloy::{
         Provider,
         ProviderBuilder,
     },
+    rpc::types::TransactionRequest,
     transports::http::reqwest,
 };
 use libid_contracts::bindings::wallet::{
@@ -27,6 +28,7 @@ use libid_signer::SignerSource;
 use tokio::net::TcpListener;
 
 use crate::{
+    check::Refusal,
     config::{
         Config,
         FeeParams,
@@ -67,7 +69,8 @@ pub async fn run(
     let spec = signer.ok_or("no key: set RELAYER_SIGNER, or [key] signer")?;
     // Its error may quote the spec.
     let source = SignerSource::from_spec(&spec).map_err(|_| {
-        "the signer is neither a 64-hex-digit key nor an AWS KMS key id: fix RELAYER_SIGNER"
+        "the signer is neither a 64-hex-digit key nor an AWS KMS key id: fix RELAYER_SIGNER \
+         or [key] signer"
     })?;
     tracing::info!("signing with {}", source.describe());
     let signer = source.build_managed(Some(config.chain_id)).await?;
@@ -82,16 +85,19 @@ pub async fn run(
     }
     let stale_after = stale_after(config.tick_timeout, poll_interval);
     let relayer = Relayer::start(provider, config, &db).await?;
-    let api = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await?;
-    let metrics = TcpListener::bind((Ipv4Addr::UNSPECIFIED, metrics_port)).await?;
+    let bind = async |port| {
+        let bound = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await;
+        bound.map_err(|e| format!("port {port} cannot be bound: {e}"))
+    };
+    let (api, metrics) = (bind(port).await?, bind(metrics_port).await?);
     let service = Service::new(relayer, stale_after);
     Ok(serve(service, poll_interval, limits, (api, metrics), shutdown).await?)
 }
 
 /// The chain `provider` reads is the one `config` names, for the key at `signer`,
 /// refusing what waiting does not cure: the chain id and block time, the signer's
-/// address, the factory's code, a published release, the addresses it names, its
-/// EntryPoint, and a readable operator fee. What the running relayer serves through,
+/// address, `eth_simulateV1`, the factory's code, a published release, the addresses it
+/// names, its EntryPoint, and a readable operator fee. What the running relayer serves through,
 /// pausing or refusing requests, it returns as warnings: the latest release outside
 /// `supported_releases`, a balance under `min_balance`, and the operator fee on.
 pub async fn check<P: Provider>(
@@ -108,6 +114,7 @@ pub async fn check<P: Provider>(
         ));
     }
     block_time(provider, config).await?;
+    simulates(provider, config).await?;
     if signer != config.relayer {
         let at = config.relayer;
         return fail(format!(
@@ -166,6 +173,30 @@ pub async fn check<P: Provider>(
     }
     warnings.extend(operator_fee(provider, config).await?);
     Ok(warnings)
+}
+
+/// `eth_simulateV1` as every request's cuts run it: two calls in one block after the
+/// latest, at a set time.
+async fn simulates<P: Provider>(provider: &P, config: &Config) -> Result<(), Error> {
+    let call = TransactionRequest::default()
+        .from(config.relayer)
+        .to(config.relayer);
+    let ran = async {
+        let latest = gas::latest(provider).await?.timestamp;
+        let time = latest + config.inclusion_window.as_secs();
+        gas::simulate_all(provider, vec![call.clone(), call], time).await
+    };
+    let e = match ran.await {
+        Ok(runs) if runs.len() == 2 => return Ok(()),
+        Ok(runs) => format!("it ran {} of two calls", runs.len()),
+        Err(Refusal::Node(e)) => e,
+        Err(e) => format!("{e:?}"),
+    };
+    Err(format!(
+        "the node's eth_simulateV1 of two calls in one block at a set time, which every \
+         request runs, failed ({e}): point rpc_url at a node that serves it"
+    )
+    .into())
 }
 
 /// `block_time` within 25% of the chain's mean over the blocks of the last

@@ -50,6 +50,13 @@ pub const FEE_PERCENT: u64 = 10;
 /// swap's 250k more.
 pub const SESSION_GAS_LIMIT: u64 = 1_000_000;
 
+/// What each login of a batch may take over `session_gas_limit`: one on a real GitHub
+/// proof, the dearest, adds 1.79M to a quote on anvil.
+pub const LOGIN_GAS: u64 = 1_800_000;
+
+/// The longest root delay whose operation the relayer executes itself.
+pub const MAX_ROOT_DELAY: Duration = Duration::from_secs(10);
+
 /// The highest gas limit of a repay batch, refund calls only: a below-quorum refund is
 /// relayed at 163k on anvil, a passkey's 16k more.
 pub const REPAY_GAS_LIMIT: u64 = 300_000;
@@ -199,12 +206,19 @@ pub struct Config {
     /// How long a batch that does not repay holds its client IP for identities that
     /// never repaid one, as `ClientHeld`.
     pub loss_hold: Duration,
-    /// The highest gas limit of a session batch.
+    /// The highest gas limit of a session batch without a login, and what a sign-in may
+    /// take beyond its logins while onboarding is unsponsored.
     pub session_gas_limit: u64,
     /// The highest gas limit of a repay batch.
     pub repay_gas_limit: u64,
-    /// Whether a batch that creates its wallet is sponsored; never on chain 1.
+    /// Whether the first sign-in of a wallet that never had a session is sponsored;
+    /// never on chain 1.
     pub sponsor_onboarding: bool,
+    /// What each login of a batch adds to its highest gas limit, up to `max_gas_limit`.
+    pub login_gas: u64,
+    /// The longest root delay of a wallet whose queued operation the relayer executes,
+    /// as a second step that the batch's refund pays for.
+    pub max_root_delay: Duration,
     /// The most a tick may take: past it, the tick is dropped where it stands.
     pub tick_timeout: Duration,
 }
@@ -245,6 +259,8 @@ impl Config {
             session_gas_limit: SESSION_GAS_LIMIT,
             repay_gas_limit: REPAY_GAS_LIMIT,
             sponsor_onboarding: true,
+            login_gas: LOGIN_GAS,
+            max_root_delay: MAX_ROOT_DELAY,
             tick_timeout: TICK_TIMEOUT,
         };
         let window = config.blocks(config.inclusion_window);
@@ -255,8 +271,8 @@ impl Config {
     /// Refuses settings the sender cannot keep: no supported release, a max gas limit
     /// above [`MAX_TX_GAS`], an inclusion window shorter than two blocks, a max cancel
     /// fee below 1.1 × M, a tip percentile outside 50 to 90, an L1 margin under 100%,
-    /// no receipt lag, a gas cap that its windows never admit, or onboarding sponsored
-    /// on chain 1.
+    /// no receipt lag, a fixed fee rule with a 0 denominator or elasticity, a gas cap
+    /// that its windows never admit, or onboarding sponsored on chain 1.
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.supported_releases.is_empty() {
             return Err("supported_releases is empty; list a release".into());
@@ -299,10 +315,35 @@ impl Config {
         if self.receipt_lag_blocks == 0 {
             return Err("receipt_lag_blocks is 0; set it to 1 or more".into());
         }
+        if self.node_error_ticks == 0 {
+            return Err("node_error_ticks is 0; set it to 1 or more".into());
+        }
+        if let FeeParams::Fixed(rule) = self.fee_params {
+            let (d, e) = (rule.denominator, rule.elasticity);
+            if d == 0 || e == 0 {
+                let rule = format!("fixed denominator {d} or elasticity {e}");
+                return Err(format!("fee_params' {rule} is 0; set both above 0"));
+            }
+        }
         if self.max_gas_limit > MAX_TX_GAS {
             let max = self.max_gas_limit;
             let most = format!("a transaction's {MAX_TX_GAS} (EIP-7825)");
             return Err(format!("max_gas_limit {max} is above {most}; lower it"));
+        }
+        if self.block_time.is_zero() {
+            return Err("block_time is 0; set it above 0".into());
+        }
+        let seconds = [
+            ("inclusion_window", self.inclusion_window),
+            ("quote_validity", self.quote_validity),
+            ("queue_wait", self.queue_wait),
+            ("loss_hold", self.loss_hold),
+            ("max_root_delay", self.max_root_delay),
+        ];
+        for (name, d) in seconds {
+            if d.subsec_nanos() != 0 {
+                return Err(format!("{name} {d:?} is not whole seconds; round it"));
+            }
         }
         if self.inclusion_window < 2 * self.block_time {
             let (w, b) = (self.inclusion_window, self.block_time);

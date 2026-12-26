@@ -8,16 +8,40 @@ include!("common/onboarding.rs");
 
 type Rel = Relayer<DynProvider>;
 
-use std::sync::atomic::AtomicU8;
+use std::{
+    sync::atomic::AtomicU8,
+    time::Duration,
+};
 
 use alloy::eips::BlockId;
+use relayer::relay::Stop;
 
 impl Onboarding {
     /// The onboarding relayed, signed to expire `secs` after the latest block.
-    async fn onboard(&self, r: &Rel, secs: u64) -> Result<B256, Refusal> {
+    async fn onboard(
+        &self,
+        r: &Relayer<impl Provider>,
+        secs: u64,
+    ) -> Result<B256, Refusal> {
         let (now, calls) = (self.now().await, encode_executions(&self.onboarding()));
         let data = self.sign_until(calls, self.value, now, now + secs);
         r.relay(&self.request(data)).await
+    }
+
+    /// A batch of the onboarded wallet repaying the refund, signed by its session K.
+    async fn session_request(&self) -> Request {
+        let b = Batch(
+            vec![self.repay(self.refund())],
+            U256::ZERO,
+            vec![&self.k],
+            None,
+        );
+        let data = self.authorize(&b, Some(&[50_000])).await;
+        Request {
+            create: None,
+            gas_limit: self.limit(&data, U256::ZERO).await,
+            ..self.request(data)
+        }
     }
 
     /// The onboarding relayed by `r`, signed to expire at the latest a relay accepts.
@@ -161,8 +185,20 @@ const SLOW: u8 = 15;
 /// Refuses the next raw transaction unsent as Nethermind does one that a pending
 /// transaction of the key holds its nonce against.
 const NOT_ALLOWED: u8 = 16;
+/// Answers `eth_simulateV1` of more than one call with an error response.
+const CUTS_DOWN: u8 = 17;
+/// Answers a receipt with no block, as for a pending transaction.
+const PENDING: u8 = 18;
+/// Answers no receipt, as after a reorg that took its block back.
+const GONE: u8 = 19;
+/// Mines a block [`AGES`] later, then refuses the next raw transaction unsent as
+/// oversized.
+const AGED: u8 = 20;
+const AGES: u64 = 20;
+/// Mines a block [`AGES`] later before it answers the next receipt.
+const ARRIVES: u8 = 21;
 
-const SLOWLY: std::time::Duration = std::time::Duration::from_secs(3);
+const SLOWLY: Duration = Duration::from_secs(1);
 
 type Boxed<'a, T> =
     alloy::transports::BoxFuture<'a, alloy::transports::TransportResult<T>>;
@@ -191,6 +227,25 @@ impl Provider for Racing {
             BROKE => tx.from(Address::repeat_byte(2)),
             _ => tx,
         })
+    }
+
+    fn simulate<'req>(
+        &self,
+        payload: &'req alloy::rpc::types::simulate::SimulatePayload,
+    ) -> alloy::providers::RpcWithBlock<
+        &'req alloy::rpc::types::simulate::SimulatePayload,
+        Vec<alloy::rpc::types::simulate::SimulatedBlock<alloy::rpc::types::Block>>,
+    > {
+        let calls: usize = payload
+            .block_state_calls
+            .iter()
+            .map(|b| b.calls.len())
+            .sum();
+        if self.1.load(Ordering::Relaxed) == CUTS_DOWN && calls > 1 {
+            // A method anvil lacks: its error response.
+            return self.0.client().request("eth_simulateV0", payload).into();
+        }
+        self.0.simulate(payload)
     }
 
     fn get_balance(
@@ -268,6 +323,25 @@ impl Provider for Racing {
             if mode == DOWN && receipt {
                 return Err(alloy::transports::TransportErrorKind::custom_str("down"));
             }
+            if mode == PENDING && receipt {
+                let mut receipt: serde_json::Value =
+                    self.0.raw_request(method, params).await?;
+                if let Some(fields) = receipt.as_object_mut() {
+                    fields.insert("blockHash".into(), serde_json::Value::Null);
+                    fields.insert("blockNumber".into(), serde_json::Value::Null);
+                }
+                return Ok(serde_json::from_value(receipt).unwrap());
+            }
+            if mode == ARRIVES && receipt {
+                self.1.store(0, Ordering::Relaxed);
+                let latest = self.0.get_block_by_number(Default::default()).await?;
+                let at = latest.unwrap().header.timestamp + AGES;
+                self.0.anvil_set_next_block_timestamp(at).await?;
+                self.0.evm_mine(None).await?;
+            }
+            if mode == GONE && receipt {
+                return Ok(serde_json::from_value(serde_json::Value::Null).unwrap());
+            }
             if mode == L1_WEI && receipt {
                 let mut receipt: serde_json::Value =
                     self.0.raw_request(method, params).await?;
@@ -305,12 +379,18 @@ impl Provider for Racing {
                 self.1.store(SLOW, Ordering::Relaxed);
                 tokio::time::sleep(SLOWLY).await;
             }
+            if mode == AGED {
+                let latest = self.0.get_block_by_number(Default::default()).await?;
+                let at = latest.unwrap().header.timestamp + AGES;
+                self.0.anvil_set_next_block_timestamp(at).await?;
+                self.0.evm_mine(None).await?;
+            }
             if mode == NOT_ALLOWED {
                 let refused = r#"{"code": -32010, "message": "ReplacementNotAllowed"}"#;
                 let refused = serde_json::from_str(refused).unwrap();
                 return Err(alloy::transports::RpcError::ErrorResp(refused));
             }
-            if mode == OVERSIZED || mode == SLOW {
+            if [OVERSIZED, SLOW, AGED].contains(&mode) {
                 let refused = r#"{"code": -32000, "message": "OversizedData"}"#;
                 let refused = serde_json::from_str(refused).unwrap();
                 return Err(alloy::transports::RpcError::ErrorResp(refused));
@@ -334,6 +414,72 @@ impl Provider for Racing {
             Err(alloy::transports::RpcError::ErrorResp(echoed))
         })
     }
+}
+
+/// Sets the identity's debt in the ledger at `.1` as a run is simulated: after a check
+/// reads its terms, before it queues. Signs with the wrapped provider's wallet.
+struct Indebting(DynProvider, PathBuf, (B256, B256), U256);
+
+impl Provider for Indebting {
+    fn root(&self) -> &alloy::providers::RootProvider {
+        self.0.root()
+    }
+
+    fn fill_and_sign_transaction<'a, 'b>(
+        &'a self,
+        tx: TransactionRequest,
+    ) -> Boxed<'b, alloy::consensus::TxEnvelope>
+    where
+        'a: 'b,
+    {
+        Box::pin(self.0.fill_and_sign_transaction(tx))
+    }
+
+    fn simulate<'req>(
+        &self,
+        payload: &'req alloy::rpc::types::simulate::SimulatePayload,
+    ) -> alloy::providers::RpcWithBlock<
+        &'req alloy::rpc::types::simulate::SimulatePayload,
+        Vec<alloy::rpc::types::simulate::SimulatedBlock<alloy::rpc::types::Block>>,
+    > {
+        owe(&self.1, self.2, self.3);
+        self.0.simulate(payload)
+    }
+}
+
+/// A debt raised between a batch's check and its queueing refuses it, a sign-in too:
+/// it repays only the debt it was checked with.
+#[tokio::test]
+async fn a_debt_raised_after_the_check_refuses_the_batch() {
+    let o = Onboarding::new(true).await;
+    let (path, debt) = (db("raised"), U256::ONE);
+    let indebting = Indebting(o.relayer.clone(), path.clone(), o.identity(), debt);
+    let r = Relayer::start(indebting, o.config(), &path).await.unwrap();
+    let refused = r.relay(&o.request_for(&o.onboarding()).await).await;
+    let owed = matches!(refused, Err(Refusal::DebtOwed { debt: d }) if d == debt);
+    assert!(owed, "{refused:?}");
+}
+
+/// A debt cleared between a batch's check and its queueing is not the batch's to
+/// repay: reverting, it fails no repay.
+#[tokio::test]
+async fn a_debt_cleared_after_the_check_is_not_repaid() {
+    let o = Onboarding::new(true).await;
+    let path = db("cleared");
+    let clearing = Indebting(o.relayer.clone(), path.clone(), o.identity(), U256::ZERO);
+    let r = Relayer::start(clearing, o.config(), &path).await.unwrap();
+    owe(&path, o.identity(), U256::from(LINK_FEE));
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let id = o.queue(&r).await;
+    r.tick().await.unwrap();
+    o.set_code(o.wallet, "60006000fd").await; // REVERT: mined, status 0
+    let reverted = |s: &Status| matches!(s, Status::Included { reverted: true, .. });
+    o.settle(&r, id, reverted).await;
+    assert_eq!(
+        failed_repays(&path),
+        0,
+        "a repay of a debt cleared before it"
+    );
 }
 
 /// One id and one transaction for a request delivered twice, across a restart
@@ -368,7 +514,8 @@ async fn the_same_request_twice_is_one_id_and_one_transaction() {
     assert!(r.status(id).await.is_ok(), "dropped before its lag");
     o.owner.anvil_mine(Some(1), None).await.unwrap();
     r.tick().await.unwrap();
-    assert!(r.status(id).await.is_err(), "kept past its lag");
+    let gone = r.status(id).await.expect_err("kept past its lag");
+    assert!(matches!(gone.downcast_ref(), Some(Stop::Unknown)), "{gone}");
     drop(r);
     o.foreign().await;
     let refused = o.restart(&db).await.err().unwrap();
@@ -399,7 +546,7 @@ async fn a_second_instance_or_an_older_schema_is_refused() {
     assert!(o.start(&db).await.err().unwrap().contains(&lock));
     let old = crate::db("schema");
     let conn = rusqlite::Connection::open(&old).unwrap();
-    conn.execute_batch("CREATE TABLE nonce (next); PRAGMA user_version = 5")
+    conn.execute_batch("CREATE TABLE nonce (next); PRAGMA user_version = 11")
         .unwrap();
     let refused = o.start(&old).await.err().unwrap();
     assert!(refused.contains("fresh database file"), "{refused}");
@@ -423,12 +570,17 @@ async fn a_second_instance_or_an_older_schema_is_refused() {
         session_gas_limit: 2_000_001,
         ..o.config()
     };
+    let instant = Config {
+        block_time: std::time::Duration::ZERO,
+        ..o.config()
+    };
     for (config, setting) in [
         (short, "inclusion_window"),
         (cheap, "max_cancel_fee_percent"),
         (none, "supported_releases"),
         (mainnet, "sponsor_onboarding"),
         (heavy, "session_gas_limit 2000001 is over per_node_gas's"),
+        (instant, "block_time is 0"),
     ] {
         let refused = Relayer::start(o.relayer.clone(), config, &crate::db("bad")).await;
         let refused = refused.err().unwrap().to_string();
@@ -638,7 +790,144 @@ async fn a_lost_send_that_no_longer_runs_is_cancelled_at_once() {
     r.tick().await.unwrap();
     let hashes = r.status(id).await.unwrap().tx_hashes;
     assert_eq!(hashes.len(), 2, "not cancelled at once");
+    let cancel = o.tx(hashes[1]).await.inner.max_fee_per_gas();
+    assert_eq!(cancel, (cap * 11).div_ceil(10), "not 1.1× the send's cap");
     o.settle(&r, id, |s| matches!(s, Status::Cancelled)).await;
+}
+
+/// What the relayers of all this file's tests log, once one installs it.
+#[derive(Clone, Default)]
+struct Logged(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logged {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(line)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A cancel is logged once, however many ticks it takes to land, with its request's id,
+/// the hash it replaces and why: its window ended, or its send no longer runs.
+#[tokio::test]
+async fn a_cancel_is_logged_once_with_its_reason() {
+    let logged = Logged::default();
+    let writer = logged.clone();
+    let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone());
+    tracing::subscriber::set_global_default(subscriber.finish()).unwrap();
+    for reverts in [false, true] {
+        let o = Onboarding::new(true).await;
+        let r = o.start(&db("cancel-logged")).await.unwrap();
+        o.owner.anvil_set_auto_mine(false).await.unwrap();
+        let id = o.queue(&r).await;
+        r.tick().await.unwrap();
+        let sent = r.status(id).await.unwrap().tx_hashes[0];
+        o.owner.anvil_drop_transaction(sent).await.unwrap();
+        let late = o.now().await + o.config().inclusion_window.as_secs();
+        let (at, why) = match reverts {
+            true => {
+                o.set_code(o.stack.factory, "5f5ffd").await;
+                (late - 1, "Reverted".to_owned())
+            }
+            false => (late, format!("not mined by {late}")),
+        };
+        o.owner.anvil_set_next_block_timestamp(at).await.unwrap();
+        o.owner.evm_mine(None).await.unwrap();
+        for _ in 0..3 {
+            r.tick().await.unwrap();
+        }
+        let text = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+        let this = format!("cancelling {id}");
+        let cancels: Vec<_> = text.lines().filter(|l| l.contains(&this)).collect();
+        let [line] = cancels[..] else {
+            panic!("{cancels:?}")
+        };
+        for part in [format!("sent as {sent}"), why] {
+            assert!(line.contains(&part), "no {part}: {line}");
+        }
+        o.settle(&r, id, |s| matches!(s, Status::Cancelled)).await;
+    }
+}
+
+/// A lost send whose run the node refuses for good, as with no funds, is cancelled at
+/// once, not held as each tick's error until its window ends.
+#[tokio::test]
+async fn a_lost_send_whose_run_the_node_refuses_for_good_is_cancelled_at_once() {
+    let o = Onboarding::new(true).await;
+    let (r, mode) = o.armable(&db("lost-broke")).await;
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let id = o.queue(&r).await;
+    r.tick().await.unwrap();
+    let sent = r.status(id).await.unwrap().tx_hashes[0];
+    o.owner.anvil_drop_transaction(sent).await.unwrap();
+    o.owner.evm_mine(None).await.unwrap();
+    mode.store(BROKE, Ordering::Relaxed);
+    r.tick().await.unwrap();
+    let hashes = r.status(id).await.unwrap().tx_hashes;
+    assert_eq!(hashes.len(), 2, "not cancelled at once");
+}
+
+/// A landed cancel whose balances are unread is pending, then charged once they read.
+#[tokio::test]
+async fn a_cancel_is_pending_until_its_balances_are_read() {
+    let (o, path) = (Onboarding::new(true).await, db("blind-cancel"));
+    let (r, mode) = o.armable(&path).await;
+    let pending = || relayer::stats::stats(&path).unwrap().pending;
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let id = o.queue(&r).await;
+    r.tick().await.unwrap();
+    let sent = r.status(id).await.unwrap().tx_hashes[0];
+    o.owner.anvil_drop_transaction(sent).await.unwrap();
+    o.set_code(o.stack.factory, "5f5ffd").await; // the factory now reverts
+    o.owner.evm_mine(None).await.unwrap();
+    r.tick().await.unwrap(); // its cancel, broadcast unarmed
+    mode.store(BLIND, Ordering::Relaxed);
+    let report = o.settle(&r, id, |s| matches!(s, Status::Cancelled)).await;
+    r.tick().await.unwrap();
+    assert_eq!(pending(), 1, "charged before read");
+    mode.store(0, Ordering::Relaxed);
+    r.tick().await.unwrap();
+    assert_eq!(pending(), 0, "uncharged");
+    let cancel = gas_cost(&o.receipt(report.tx_hashes[1]).await);
+    assert_eq!(relayer::stats::stats(&path).unwrap().spent, cancel);
+}
+
+/// A landed cancel whose balances stay unread past `receipt_lag_blocks` is the
+/// relayer's: the debt its row was admitted to repay stays, and it is no failed repay.
+#[tokio::test]
+async fn a_cancel_unread_past_the_lag_keeps_its_debt() {
+    let (o, path) = (Onboarding::new(true).await, db("blind-cancel-lag"));
+    let (r, mode) = o.armable(&path).await;
+    let owed = U256::from(1_000_000_000u64);
+    owe(&path, o.identity(), owed);
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let id = o.queue(&r).await;
+    r.tick().await.unwrap();
+    let sent = r.status(id).await.unwrap().tx_hashes[0];
+    o.owner.anvil_drop_transaction(sent).await.unwrap();
+    o.set_code(o.stack.factory, "5f5ffd").await; // the factory now reverts
+    o.owner.evm_mine(None).await.unwrap();
+    r.tick().await.unwrap(); // its cancel
+    mode.store(BLIND, Ordering::Relaxed);
+    let report = o.settle(&r, id, |s| matches!(s, Status::Cancelled)).await;
+    let lag = o.config().receipt_lag_blocks;
+    o.owner.anvil_mine(Some(lag), None).await.unwrap();
+    r.tick().await.unwrap();
+    mode.store(0, Ordering::Relaxed);
+    let cancel = gas_cost(&o.receipt(report.tx_hashes[1]).await);
+    let stats = relayer::stats::stats(&path).unwrap();
+    assert_eq!(
+        (stats.debt, stats.spent, stats.repaid, stats.pending),
+        (owed, cancel, U256::ZERO, 0),
+        "not borne"
+    );
+    assert_eq!(
+        failed_repays(&path),
+        0,
+        "a cancel counted as a failed repay"
+    );
 }
 
 /// The original wins the nonce over its cancel: resolved from its receipt, no pause.
@@ -715,6 +1004,36 @@ async fn a_foreign_transaction_at_a_stored_nonce_pauses_sending() {
     assert!(refused.contains("inspect the key's nonce"), "{refused}");
 }
 
+/// A landed send left uncharged whose receipt a reorg takes back, its nonce still
+/// mined, is in flight again: it pauses sending `receipt_lag_blocks` later.
+#[tokio::test]
+async fn an_uncharged_send_whose_receipt_vanishes_pauses_sending() {
+    let (o, path) = (Onboarding::new(true).await, db("gone"));
+    let (r, mode) = o.armable(&path).await;
+    let id = o.queue(&r).await;
+    r.tick().await.unwrap();
+    mode.store(BLIND, Ordering::Relaxed);
+    o.settle(&r, id, |s| matches!(s, Status::Included { .. }))
+        .await;
+    assert_eq!(relayer::stats::stats(&path).unwrap().pending, 1, "charged");
+    mode.store(GONE, Ordering::Relaxed);
+    for lag in 0..=o.config().receipt_lag_blocks {
+        assert!(!r.paused(), "paused {lag} blocks after a missing receipt");
+        r.tick().await.unwrap();
+        o.owner.evm_mine(None).await.unwrap();
+    }
+    r.tick().await.unwrap();
+    let status = r.status(id).await.unwrap().status;
+    assert!(r.paused(), "no pause on a vanished receipt: {status:?}");
+    assert!(matches!(status, Status::Sent), "{status:?}");
+    let hash = r.status(id).await.unwrap().tx_hashes[0];
+    mode.store(0, Ordering::Relaxed); // the receipt served again: charged, then pruned
+    r.tick().await.unwrap();
+    assert!(!r.paused(), "paused with its receipt back");
+    let spent = relayer::stats::stats(&path).unwrap().spent;
+    assert_eq!(spent, gas_cost(&o.receipt(hash).await), "uncharged");
+}
+
 /// On an OP-stack chain a rise of the oracle's bound since the check that the refund
 /// no longer covers fails a send for `value + limit × floor + k × U`; one it covers
 /// sends. A balance below a send's worst cost fails it unpaused, and one of exactly
@@ -776,6 +1095,15 @@ async fn a_balance_of_the_worst_cost_sends_on_an_op_stack_chain() {
         panic!("{status:?}")
     };
     assert!(!r.paused(), "paused by one request");
+    // A wei short of the cost and the value, though well over the cost.
+    o.set_balance(o.relayer_address, worst - U256::ONE).await;
+    oracle(10 * gwei).await;
+    assert_eq!(r.relay(&request).await.unwrap(), id);
+    oracle(20 * gwei).await;
+    r.tick().await.unwrap();
+    let status = r.status(id).await.unwrap().status;
+    let refused = matches!(status, Status::Failed(Refusal::RelayerUnderfunded { .. }));
+    assert!(refused, "{status:?}");
     o.set_balance(o.relayer_address, worst).await;
     oracle(10 * gwei).await;
     assert_eq!(r.relay(&request).await.unwrap(), id);
@@ -834,6 +1162,74 @@ async fn an_operator_fee_pauses_sending_until_it_is_off() {
     assert!(!r.paused(), "paused with the fee off");
 }
 
+/// A receipt with no block, as for a pending transaction, is not charged: its send
+/// stays in flight until a receipt in a block is read.
+#[tokio::test]
+async fn a_receipt_with_no_block_is_not_charged() {
+    let o = Onboarding::new(true).await;
+    let (r, mode) = o.armable(&db("no-block")).await;
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let id = o.queue(&r).await;
+    r.tick().await.unwrap(); // sent
+    o.owner.evm_mine(None).await.unwrap();
+    mode.store(PENDING, Ordering::Relaxed);
+    r.tick().await.unwrap();
+    let status = r.status(id).await.unwrap().status;
+    assert!(
+        matches!(status, Status::Sent),
+        "charged at no block: {status:?}"
+    );
+    mode.store(0, Ordering::Relaxed);
+    o.settle(&r, id, included).await;
+}
+
+/// What start cannot open is named: the ledger's lock, in a directory that does not
+/// exist, and the ledger, where a directory stands.
+#[tokio::test]
+async fn a_ledger_start_cannot_open_is_named() {
+    let o = Onboarding::new(true).await;
+    let missing = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-such-dir/x.db");
+    let dir = db("a-directory");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = format!("{}.lock", missing.display());
+    for (db, named) in [(&missing, lock), (&dir, dir.display().to_string())] {
+        let started = Relayer::start(o.relayer.clone(), o.config(), db).await;
+        let e = started.err().expect("started without a ledger").to_string();
+        assert!(e.starts_with(&format!("{named} cannot be opened")), "{e}");
+    }
+}
+
+/// At a base fee of 0, a queued request whose cover no longer pays the L1 bound read at
+/// its send fails `RefundTooLow`, and the queue moves on.
+#[tokio::test]
+async fn a_cover_under_the_l1_bound_fails_at_a_zero_base_fee() {
+    let o = Onboarding::new(true).await;
+    let config = Config {
+        l1_fee: L1Fee::OpStack,
+        ..o.config()
+    };
+    // An oracle whose `getL1FeeUpperBound` is `wei`.
+    let oracle = async |wei: U256| {
+        o.set_code(ORACLE, &format!("7f{wei:064x}5f5260205ff3"))
+            .await
+    };
+    oracle(U256::ZERO).await;
+    o.owner
+        .anvil_set_next_block_base_fee_per_gas(0)
+        .await
+        .unwrap();
+    o.owner.evm_mine(None).await.unwrap();
+    let r = Relayer::start(o.relayer.clone(), config, &db("zero-base"))
+        .await
+        .unwrap();
+    let id = o.queue(&r).await;
+    oracle(o.refund()).await;
+    r.tick().await.unwrap();
+    let status = r.status(id).await.unwrap().status;
+    let failed = matches!(status, Status::Failed(Refusal::RefundTooLow { .. }));
+    assert!(failed, "{status:?}");
+}
+
 /// With M under the fee rule's growth over the window, a request sends at the floor.
 #[tokio::test]
 async fn a_max_fee_percent_under_the_window_growth_still_sends() {
@@ -856,7 +1252,7 @@ async fn a_max_fee_percent_under_the_window_growth_still_sends() {
     let id = o.queue(&r).await;
     let hash = o.settle(&r, id, included).await.tx_hashes[0];
     let floor = relayer::config::Eip1559::L1.grow(base, 5);
-    assert!(o.tx(hash).await.inner.max_fee_per_gas() >= floor);
+    assert_eq!(o.tx(hash).await.inner.max_fee_per_gas(), floor);
 }
 
 /// A transaction removed by `evm_revert` is sent again, the same raw transaction, its
@@ -900,13 +1296,61 @@ async fn a_transaction_removed_by_evm_revert_is_sent_again() {
     assert!(!r.paused());
 }
 
+/// A node that fails to run a batch's cuts refuses its relay as `Node`, not as the
+/// request's gas limit.
+#[tokio::test]
+async fn a_node_error_running_the_cuts_refuses_as_the_node() {
+    let o = Onboarding::new(true).await;
+    let r = o.racing(CUTS_DOWN, "cuts-down").await;
+    let refused = r.relay(&o.request_for(&o.onboarding()).await).await;
+    assert!(matches!(refused, Err(Refusal::Node(_))), "{refused:?}");
+}
+
+/// A reorg that removes a send charged at its worst leaves the key's nonce behind the
+/// ledger with none of ours in flight: sending pauses, the tick failing, until that
+/// nonce is mined.
+#[tokio::test]
+async fn a_nonce_behind_the_ledger_with_none_in_flight_pauses_sending() {
+    let (mut o, path) = (Onboarding::new(true).await, db("behind"));
+    let (r, mode) = o.armable(&path).await;
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let id = o.queue(&r).await;
+    r.tick().await.unwrap();
+    let hash = r.status(id).await.unwrap().tx_hashes[0];
+    let raw = o.owner.get_raw_transaction_by_hash(hash).await.unwrap();
+    let snapshot = o.owner.anvil_snapshot().await.unwrap();
+    o.owner.evm_mine(None).await.unwrap(); // the send mined
+    mode.store(GARBLED, Ordering::Relaxed);
+    for _ in 1..o.config().node_error_ticks {
+        r.tick().await.expect_err("no parse error");
+    }
+    r.tick().await.unwrap(); // charged at its worst
+    let failed = r.status(id).await.unwrap().status;
+    assert!(matches!(failed, Status::Failed(_)), "{failed:?}");
+    assert!(o.owner.anvil_revert(snapshot).await.unwrap()); // the send removed
+    mode.store(0, Ordering::Relaxed);
+    let e = r.tick().await.expect_err("sending waits unpaused");
+    assert!(r.paused(), "{e}");
+    o.other_identity(1).await;
+    let refused = r.relay(&o.request_for(&o.onboarding()).await).await;
+    assert!(matches!(refused, Err(Refusal::Paused)), "{refused:?}");
+    let pool = o.owner.get_transaction_by_hash(hash).await.unwrap();
+    if pool.is_none() {
+        let _pending = o.owner.send_raw_transaction(&raw.unwrap()).await.unwrap();
+    }
+    o.owner.evm_mine(None).await.unwrap();
+    r.tick().await.unwrap();
+    assert!(!r.paused(), "paused with the nonce mined");
+}
+
 /// A queued request whose cap from R falls below the pinned base fee's growth over the
 /// window while it waits behind a send fails `RefundTooLow` unsent once that send is
 /// cancelled, and the next is sent in the same tick.
 #[tokio::test]
 async fn a_request_priced_out_while_queued_fails_and_the_next_is_sent() {
     let mut o = Onboarding::new(true).await;
-    let r = o.start(&db("outbid")).await.unwrap();
+    let mut r = o.start(&db("outbid")).await.unwrap();
+    r.failing_tick = Duration::MAX;
     o.owner.anvil_set_auto_mine(false).await.unwrap();
     let ahead = o.queue(&r).await;
     r.tick().await.unwrap();
@@ -1016,7 +1460,8 @@ async fn an_underfunded_relayer_pauses_before_its_send() {
 #[tokio::test]
 async fn a_first_send_the_node_refuses_fails_and_the_next_is_sent() {
     let mut o = Onboarding::new(true).await;
-    let (r, mode) = o.armable(&db("oversized")).await;
+    let (mut r, mode) = o.armable(&db("oversized")).await;
+    r.failing_tick = Duration::MAX;
     let id = o.queue(&r).await;
     o.other_identity(1).await;
     let next = o.queue(&r).await;
@@ -1036,25 +1481,95 @@ async fn a_first_send_the_node_refuses_fails_and_the_next_is_sent() {
 }
 
 /// Sends the node refuses slowly fail one after another until the tick has run
-/// `FAILING_TICK`; the rest wait for the next tick.
+/// `failing_tick`, 5 seconds by default; the rest wait for the next tick.
 #[tokio::test]
 async fn a_tick_of_failing_sends_ends_with_the_rest_queued() {
-    let mut o = Onboarding::new(true).await;
-    let (r, mode) = o.armable(&db("slow")).await;
-    let mut ids = vec![o.queue(&r).await];
-    for n in 1..=2 {
-        o.other_identity(n).await;
-        ids.push(o.queue(&r).await);
+    // A stall ends a tick sooner, never later.
+    for (limit, fail) in [(SLOWLY * 2, 1..=2), (Duration::MAX, 3..=3)] {
+        let mut o = Onboarding::new(true).await;
+        let (mut r, mode) = o.armable(&db("slow")).await;
+        assert_eq!(r.failing_tick, Duration::from_secs(5));
+        r.failing_tick = limit;
+        let mut ids = vec![o.queue(&r).await];
+        for n in 1..=2 {
+            o.other_identity(n).await;
+            ids.push(o.queue(&r).await);
+        }
+        mode.store(SLOW, Ordering::Relaxed);
+        r.tick().await.unwrap();
+        let mut statuses = Vec::new();
+        for id in &ids {
+            statuses.push(r.status(*id).await.unwrap().status);
+        }
+        let failed = |s: &&Status| matches!(s, Status::Failed(Refusal::Node(_)));
+        let failed = statuses.iter().take_while(failed).count();
+        assert!(fail.contains(&failed), "{limit:?}: {statuses:?}");
+        let queued = |s: &Status| matches!(s, Status::Queued);
+        assert!(statuses[failed..].iter().all(queued), "{statuses:?}");
     }
-    mode.store(SLOW, Ordering::Relaxed);
+}
+
+/// A batch that lands in a block that arrives during the tick, seconds after the head the
+/// tick reads, still gets its second step.
+#[tokio::test]
+async fn a_batch_in_a_block_that_arrives_mid_tick_gets_its_second_step() {
+    let o = Onboarding::new(true).await;
+    o.land(&o.sign(&o.onboarding()).await, o.value).await;
+    let (r, mode) = o.armable(&db("arrives")).await;
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let op = IWebWallet::setRootDelayCall::new((5,)).abi_encode();
+    let queue = IWebWallet::queueRootCall::new((op.into(),)).abi_encode();
+    let calls = vec![
+        call(o.wallet, U256::ZERO, queue),
+        o.repay(U256::from(CLAIMED / 100)),
+    ];
+    let b = Batch(calls, U256::ZERO, vec![&o.k], None);
+    let draft = relayer::quote::Draft {
+        wallet: o.wallet,
+        create: None,
+        data: o.authorize(&b, None).await,
+    };
+    let q = r.quote(&draft).await.unwrap();
+    let data = o.authorize(&b, Some(&q.call_gas)).await;
+    let request = o.request_at(&data, q.gas_limit).await;
+    let id = r.relay(&request).await.unwrap();
     r.tick().await.unwrap();
-    let mut statuses = Vec::new();
-    for id in &ids {
-        statuses.push(r.status(*id).await.unwrap().status);
+    mode.store(ARRIVES, Ordering::Relaxed);
+    for _ in 0..4 {
+        r.tick().await.unwrap();
+        o.owner.evm_mine(None).await.unwrap();
     }
-    let failed = matches!(statuses[0], Status::Failed(Refusal::Node(_)));
-    assert!(failed, "{statuses:?}");
-    assert!(matches!(statuses[2], Status::Queued), "{statuses:?}");
+    let report = r.status(id).await.unwrap();
+    assert!(
+        matches!(report.status, Status::Included { .. }),
+        "{report:?}"
+    );
+    let wallet = IWebWallet::new(o.wallet, &o.owner);
+    let delay = wallet.rootDelay().call().await.unwrap();
+    assert_eq!(delay, 5, "{:?}", report.root);
+}
+
+/// A send after a failed one in the same tick is checked at the head then: one whose
+/// deadline no longer covers the window from it is not sent.
+#[tokio::test]
+async fn a_send_after_a_failed_one_is_checked_at_the_head_then() {
+    let mut o = Onboarding::new(true).await;
+    let (mut r, mode) = o.armable(&db("aged")).await;
+    r.failing_tick = Duration::MAX;
+    let failing = o.queue(&r).await;
+    o.other_identity(1).await;
+    let window = o.config().inclusion_window.as_secs();
+    let next = o.onboard(&r, window + AGES / 2).await.unwrap();
+    mode.store(AGED, Ordering::Relaxed);
+    r.tick().await.unwrap();
+    let failed = r.status(failing).await.unwrap().status;
+    assert!(
+        matches!(failed, Status::Failed(Refusal::Node(_))),
+        "{failed:?}"
+    );
+    let next = r.status(next).await.unwrap();
+    let expired = matches!(next.status, Status::Failed(Refusal::Expired));
+    assert!(expired && next.tx_hashes.is_empty(), "{:?}", next.status);
 }
 
 /// A first send the node refuses for now holds the queue unsent; refused for
@@ -1063,7 +1578,8 @@ async fn a_tick_of_failing_sends_ends_with_the_rest_queued() {
 #[tokio::test]
 async fn a_first_send_the_node_refuses_for_now_is_tried_again() {
     let mut o = Onboarding::new(true).await;
-    let (r, mode) = o.armable(&db("full")).await;
+    let (mut r, mode) = o.armable(&db("full")).await;
+    r.failing_tick = Duration::MAX;
     let id = o.queue(&r).await;
     o.other_identity(1).await;
     let next = o.queue(&r).await;
@@ -1268,9 +1784,9 @@ async fn a_loss_is_pending_until_its_balances_are_read() {
         let report = o.settle(&r, id, included).await;
         r.tick().await.unwrap();
         assert_eq!((pending(), lost()), (1, U256::ZERO), "charged before read");
-        let (now, calls) = (o.now().await, encode_executions(&o.onboarding()));
-        let again = o.request(o.sign_until(calls, o.value, now, now + o.longest() - 1));
-        assert!(r.relay(&again).await.is_err(), "relayed again uncharged");
+        let again = r.relay(&o.session_request().await).await;
+        let busy = matches!(again, Err(Refusal::IdentityBusy { id: busy }) if busy == id);
+        assert!(busy, "relayed again uncharged: {again:?}");
         if read {
             mode.store(0, Ordering::Relaxed);
         } else {
@@ -1343,16 +1859,22 @@ async fn an_unparsed_receipt_fails_charged_at_its_worst_after_its_ticks() {
         "not the relayer's, at its worst less its value"
     );
     assert_eq!(r.debt().unwrap(), U256::ZERO);
-    assert!(
-        r.relay(&request).await.is_err(),
-        "a landed batch relayed again"
-    );
+    let retry = Request {
+        create: None,
+        gas_limit: o.config().session_gas_limit,
+        ..request
+    };
+    let again = r.relay(&retry).await.err();
+    let Some(Refusal::Reverted { error: Some(e), .. }) = again else {
+        panic!("a landed batch relayed again: {again:?}")
+    };
+    assert_eq!(e.name(), "DigestSpent");
     assert_eq!(charged(), relayers, "a failed retry is charged");
 }
 
 /// Strikes count in a row per request, apart for its run and its receipt, and from
-/// zero for a request queued again: a send struck short of `node_error_ticks` and an
-/// unparsed receipt between readable ones charge nothing.
+/// zero for a request queued again: a send struck short of `node_error_ticks` and a
+/// landed send's unparsed receipt between readable or missing ones charge nothing.
 #[tokio::test]
 async fn strikes_reset_and_count_apart() {
     let (o, path) = (Onboarding::new(true).await, db("strikes"));
@@ -1384,12 +1906,22 @@ async fn strikes_reset_and_count_apart() {
     o.set_balance(o.relayer_address, funded).await;
     r.relay(&request).await.unwrap();
     ticks(STALL, n - 1).await;
-    ticks(GARBLED, n - 1).await;
-    ticks(GARBLED, 1).await;
-    let report = r.status(id).await.unwrap();
-    assert!(matches!(report.status, Status::Sent), "{:?}", report.status);
+    o.owner.evm_mine(None).await.unwrap(); // landed; its balances unread when readable
+    let garbled = async |k: u32, then: u8| {
+        mode.store(GARBLED, Ordering::Relaxed);
+        for _ in 0..k {
+            r.tick().await.expect_err("no strike");
+        }
+        mode.store(then, Ordering::Relaxed);
+        r.tick().await.unwrap();
+    };
+    garbled(n - 1, BLIND).await;
+    garbled(n - 1, GONE).await;
+    garbled(1, BLIND).await;
+    let status = r.status(id).await.unwrap().status;
+    assert!(matches!(status, Status::Included { .. }), "{status:?}");
     let stats = relayer::stats::stats(&path).unwrap();
-    assert_eq!(stats.debt, U256::ZERO, "charged");
+    assert_eq!(stats.pending, 1, "charged");
 }
 
 /// A receipt that does not parse for a send not yet mined holds no charge: the send
@@ -1411,7 +1943,7 @@ async fn an_unparsed_receipt_of_an_unmined_send_is_watched_and_cancelled() {
         r.tick().await.expect_err("no parse error");
     }
     assert!(matches!(r.status(id).await.unwrap().status, Status::Sent));
-    o.base_fee(send.max_fee_per_gas() * 100).await;
+    o.base_fee(send.max_fee_per_gas() * 10).await;
     o.owner.anvil_set_next_block_timestamp(late).await.unwrap();
     o.owner.evm_mine(None).await.unwrap();
     r.tick().await.expect_err("no parse error"); // its cancel's broadcast disarms
@@ -1430,10 +1962,12 @@ async fn an_unparsed_receipt_of_an_unmined_send_is_watched_and_cancelled() {
         let stats = relayer::stats::stats(&path).unwrap();
         (stats.debt, stats.spent)
     };
-    let ledger = rusqlite::Connection::open(&path).unwrap();
-    let sql = "SELECT worst FROM identities WHERE id = ?1";
-    let worst: Vec<u8> = ledger.query_row(sql, [&id[..]], |r| r.get(0)).unwrap();
-    let worst = U256::from_be_slice(&worst);
+    // The most either costs in gas, without the value the send fronts.
+    let cancel = o.tx(hashes[1]).await.inner;
+    let gas = |limit: u64, cap: u128| U256::from(limit) * U256::from(cap);
+    let worst = gas(send.gas_limit(), send.max_fee_per_gas())
+        .max(gas(cancel.gas_limit(), cancel.max_fee_per_gas()));
+    assert!(o.value > U256::ZERO);
     assert_eq!(charged(), (U256::ZERO, worst), "not the relayer's worst");
     assert_eq!(r.relay(&request).await.unwrap(), id, "not queued");
     assert_eq!(charged(), (U256::ZERO, worst), "a retry dropped the charge");
@@ -1573,6 +2107,34 @@ async fn a_send_a_reorg_removes_past_its_window_is_sent_again() {
     }
 }
 
+/// An uncharged send whose receipt vanishes while its nonce is still mined has a window
+/// from then: unmined past its first one, it is sent again, not cancelled.
+#[tokio::test]
+async fn an_uncharged_send_a_reorg_removes_past_its_window_is_sent_again() {
+    let (o, path) = (Onboarding::new(true).await, db("gone-past-window"));
+    let (r, mode) = o.armable(&path).await;
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let id = o.onboard(&r, o.longest()).await.unwrap();
+    let late = o.now().await + o.config().inclusion_window.as_secs() + 1;
+    r.tick().await.unwrap();
+    let snap = o.owner.anvil_snapshot().await.unwrap();
+    o.mine_at(late, None).await;
+    mode.store(BLIND, Ordering::Relaxed);
+    r.tick().await.unwrap();
+    assert!(included(&r.status(id).await.unwrap().status));
+    mode.store(GONE, Ordering::Relaxed); // the receipt first, its nonce still mined
+    r.tick().await.unwrap();
+    let status = r.status(id).await.unwrap().status;
+    assert!(matches!(status, Status::Sent), "{status:?}");
+    mode.store(0, Ordering::Relaxed);
+    assert!(o.owner.anvil_revert(snap).await.unwrap());
+    o.owner.anvil_drop_all_transactions().await.unwrap();
+    o.mine_at(late + 1, None).await;
+    r.tick().await.unwrap();
+    assert_eq!(r.status(id).await.unwrap().tx_hashes.len(), 1, "cancelled");
+    o.settle(&r, id, included).await;
+}
+
 /// A send in flight at start whose deadline comes before a window's end is sent again,
 /// and cancelled at the deadline.
 #[tokio::test]
@@ -1665,6 +2227,36 @@ async fn unread_balances_charge_their_cost() {
     let again = o.batch(o.repay(o.refund() + U256::ONE));
     let again = r.relay(&o.request_for(&again).await).await;
     assert!(again.is_ok(), "{again:?}");
+}
+
+/// A receipt first read more than `receipt_lag_blocks` after its block still waits for
+/// its balances: one failed read charges nothing, and once they read, the unrefunded
+/// send is its identity's.
+#[tokio::test]
+async fn a_late_receipt_is_not_charged_on_one_failed_read() {
+    let (o, path) = (Onboarding::new(true).await, db("late-receipt"));
+    let (r, mode) = o.armable(&path).await;
+    let owed = U256::from(1_000_000_000u64);
+    owe(&path, o.identity(), owed);
+    o.owner.anvil_set_auto_mine(false).await.unwrap();
+    let id = o.queue(&r).await;
+    r.tick().await.unwrap();
+    let hash = r.status(id).await.unwrap().tx_hashes[0];
+    o.set_code(o.wallet, "00").await; // STOP: mined, no refund
+    let lag = o.config().receipt_lag_blocks;
+    o.owner.anvil_mine(Some(lag + 2), None).await.unwrap();
+    mode.store(BLIND, Ordering::Relaxed);
+    r.tick().await.unwrap();
+    let stats = || relayer::stats::stats(&path).unwrap();
+    assert_eq!(
+        (stats().pending, stats().debt),
+        (1, owed),
+        "charged on one failed read"
+    );
+    mode.store(0, Ordering::Relaxed);
+    r.tick().await.unwrap();
+    let lost = gas_cost(&o.receipt(hash).await) + o.value;
+    assert_eq!((stats().pending, stats().debt), (0, owed + lost));
 }
 
 /// A reverted batch is charged its gas and its receipt's `l1Fee`.

@@ -33,6 +33,22 @@ impl Onboarding {
         [vec![self.login(&key, n)], calls].concat()
     }
 
+    /// A link of identity `n` to the wallet, in a batch of its own.
+    fn link(&self, n: u8) -> Execution {
+        let wallet = self.wallet;
+        let data =
+            transaction_data(self.chain_id, wallet, wallet, &Bytes::new(), &admin());
+        let list = stub_payload(&StubPayload {
+            ceremonyVersion: 1,
+            operationDomain: LINK_IDENTITY_DOMAIN,
+            authorizationNonce: B256::repeat_byte(n),
+            transactionData: data,
+        });
+        let link = (self.stack.platform, 2 + u16::from(n), list, admin());
+        let link = IWebWallet::linkIdentityCall::new(link);
+        call(wallet, self.value, link.abi_encode())
+    }
+
     async fn quote_with(&self, config: &Config, b: &Batch<'_>) -> Quote {
         self.try_quote(config, b).await.unwrap()
     }
@@ -643,6 +659,39 @@ async fn a_high_tip_is_quoted_at_most_a_sends_cap() {
     // At M = 100% the cap is under the base fee grown over the validity and the window.
     let q = o.quote_with(&at(100), &b).await;
     assert_eq!(q.max_fee_per_gas, grow(15), "not at the floor");
+    // Under the cap, the floor and the tip every block of the last 10 paid.
+    let q = o.quote_with(&at(u64::MAX), &b).await;
+    let tip = 1_000_000_000_000;
+    assert_eq!(
+        q.max_fee_per_gas,
+        grow(15) + tip,
+        "not the floor and the tip"
+    );
+}
+
+/// Reverts unless the block's timestamp is above the word it is called with.
+const AFTER: &str = "5f354211600a575f5ffd5b00";
+
+/// A draft runs in a block at the end of the inclusion window: a call that needs a
+/// later block reverts its quote.
+#[tokio::test]
+async fn a_draft_runs_at_the_end_of_the_inclusion_window() {
+    let o = Onboarding::new(true).await;
+    let probe = Address::repeat_byte(0x7e);
+    o.set_code(probe, AFTER).await;
+    let late = o.now().await + o.config().inclusion_window.as_secs();
+    let quote = async |after: u64| {
+        let mut calls = o.onboarding();
+        calls.push(call(probe, U256::ZERO, U256::from(after).to_be_bytes_vec()));
+        let b = Batch(calls, o.value, vec![&o.k], None);
+        o.try_quote(&o.config(), &b).await
+    };
+    quote(late - 1).await.unwrap();
+    let refused = quote(late).await;
+    assert!(
+        matches!(refused, Err(Refusal::Reverted { .. })),
+        "{refused:?}"
+    );
 }
 
 /// An existing wallet's batch without a login, signed by a key with no session there,
@@ -686,6 +735,205 @@ async fn an_existing_wallet_is_relayed_signing_in_again_or_by_a_live_session() {
     let wallet = IWebWallet::new(o.wallet, &o.owner);
     let session = wallet.sessionOf(fresh).call().await.unwrap();
     assert!(session.byProof, "no session by login");
+}
+
+/// A live session's batch that links another identity to its wallet may take
+/// `login_gas` over `session_gas_limit`, at most `max_gas_limit`, and fills no window of
+/// its identity's session gas: it lands over both, and the identity is linked.
+#[tokio::test]
+async fn a_live_sessions_link_has_room_for_a_proof() {
+    let o = Onboarding::new(true).await;
+    o.land(&o.sign(&o.onboarding()).await, o.value).await;
+    let refund = o.repay(o.value + U256::from(CLAIMED / 100));
+    let link = Batch(vec![o.link(1), refund], o.value, vec![&o.k], None);
+    let capped = |max_gas_limit| Config {
+        max_gas_limit,
+        session_gas_limit: 100_000,
+        repay_gas_limit: 100_000,
+        per_node: "100K/1h".parse().unwrap(),
+        ..o.config()
+    };
+    let config = capped(o.config().max_gas_limit);
+    let q = o.quote_with(&config, &link).await;
+    let low = q.gas_limit - 10_000; // a dummy signature's zero bytes vary
+    let over = o.try_quote(&capped(low), &link).await;
+    let named = matches!(over, Err(Refusal::GasLimitTooHigh { max }) if max == low);
+    assert!(named, "{over:?}");
+    let data = o.authorize(&link, Some(&q.call_gas)).await;
+    let path = db("link");
+    let r = Relayer::start(o.relayer.clone(), config, &path).await;
+    let r = r.unwrap();
+    let most = 100_000 + o.config().login_gas;
+    let over = r.relay(&o.request_at(&data, most + 1).await).await;
+    let named = matches!(over, Err(Refusal::GasLimitTooHigh { max }) if max == most);
+    assert!(named, "{over:?}");
+    let request = o.request_at(&data, q.gas_limit).await;
+    let id = r.relay(&request).await.unwrap();
+    o.settle(&r, id, included).await;
+    let linked = keccak256((o.stack.platform, identity(1).0).abi_encode());
+    let wallet = IWebWallet::new(o.wallet, &o.owner);
+    assert!(wallet.isLinked(linked).call().await.unwrap(), "not linked");
+}
+
+/// A person who lost a wallet takes an identity off it from their new one: the login
+/// that removes the old wallet's sessions has the same room there.
+#[tokio::test]
+async fn a_login_on_another_wallet_has_room_for_a_proof() {
+    let mut o = Onboarding::new(true).await;
+    o.land(&o.sign(&o.onboarding()).await, o.value).await;
+    let (lost, key, version) = (o.wallet, key_of(&o.k), o.version);
+    o.other_identity(1).await;
+    o.land(&o.sign(&o.onboarding()).await, o.value).await;
+    let none = Bytes::new();
+    let remove = stub_payload(&StubPayload {
+        ceremonyVersion: 1,
+        operationDomain: REMOVE_SESSIONS_DOMAIN,
+        authorizationNonce: B256::repeat_byte(9),
+        transactionData: transaction_data(o.chain_id, lost, o.wallet, &none, &admin()),
+    });
+    let remove = (o.stack.platform, version, remove, admin());
+    let remove = IWebWallet::removeSessionsByLoginCall::new(remove).abi_encode();
+    let refund = o.repay(o.value + U256::from(CLAIMED / 100));
+    let calls = vec![call(lost, o.value, remove), refund];
+    let b = Batch(calls, o.value, vec![&o.k], None);
+    let config = Config {
+        session_gas_limit: 100_000,
+        ..o.config()
+    };
+    let q = o.quote_with(&config, &b).await;
+    let data = o.authorize(&b, Some(&q.call_gas)).await;
+    o.send(&o.request_at(&data, q.gas_limit).await).await;
+    let lost = IWebWallet::new(lost, &o.owner);
+    let session = lost.sessionOf(key).call().await.unwrap();
+    assert_eq!(session.identity, B256::ZERO, "its session is live");
+}
+
+/// Where onboarding is unsponsored, a sign-in has room for each of its logins. A third
+/// one is refused by name, wherever onboarding is sponsored too.
+#[tokio::test]
+async fn each_login_of_a_sign_in_has_room_for_its_proof_up_to_two() {
+    let o = Onboarding::new(true).await;
+    o.land(&o.sign(&o.onboarding()).await, o.value).await;
+    let unsponsored = Config {
+        sponsor_onboarding: false,
+        ..o.config()
+    };
+    for n in 1..=3 {
+        let keys: Vec<_> = (0..n).map(|_| PrivateKeySigner::random()).collect();
+        let calls = keys.iter().zip(2u8..).map(|(k, i)| o.login(&key_of(k), i));
+        let value = o.value * U256::from(n);
+        let refund = o.repay(value + U256::from(CLAIMED / 100));
+        let calls = calls.chain([refund]).collect();
+        let b = Batch(calls, value, keys.iter().collect(), None);
+        let logins = n as u64;
+        let most = unsponsored.session_gas_limit + logins * unsponsored.login_gas;
+        let data = o.authorize(&b, Some(&vec![CALL_GAS; n + 1])).await;
+        let request = o.request_at(&data, most + 1).await;
+        let over = async |c| request.check_with(&o.relayer, c, owing_nothing).await;
+        if n < 3 {
+            o.quote_with(&unsponsored, &b).await;
+            let over = over(&unsponsored).await;
+            let named =
+                matches!(over, Err(Refusal::GasLimitTooHigh { max }) if max == most);
+            assert!(named, "{n} logins: {over:?}");
+            continue;
+        }
+        for config in [&unsponsored, &o.config()] {
+            for refused in [
+                over(config).await.err(),
+                o.try_quote(config, &b).await.err(),
+            ] {
+                let name = refused.map(|r| r.name());
+                assert_eq!(name, Some("TooManyLogins"));
+            }
+        }
+    }
+}
+
+/// Only a live session's link to its own wallet has that room: another contract's
+/// `linkIdentity` leaves its batch at `session_gas_limit`, a stranger's link is no
+/// session batch, and an identity's debt is owed before its link.
+#[tokio::test]
+async fn a_link_that_proves_nothing_has_a_session_batchs_gas() {
+    let o = Onboarding::new(true).await;
+    o.land(&o.sign(&o.onboarding()).await, o.value).await;
+    let refund = o.repay(o.value + U256::from(CLAIMED / 100));
+    let linked = |link| vec![link, refund.clone()];
+    let config = Config {
+        session_gas_limit: 100_000,
+        ..o.config()
+    };
+    let other = Address::repeat_byte(0x70); // returns true to any call
+    o.set_code(other, "600160005260206000f3").await;
+    let elsewhere = Execution {
+        target: other,
+        value: U256::ZERO,
+        ..o.link(1)
+    };
+    let b = Batch(linked(elsewhere), U256::ZERO, vec![&o.k], None);
+    let refused = o.try_quote(&config, &b).await;
+    let session = matches!(refused, Err(Refusal::GasLimitTooHigh { max: 100_000 }));
+    assert!(session, "{refused:?}");
+    let stranger = PrivateKeySigner::random();
+    let b = Batch(linked(o.link(1)), o.value, vec![&stranger], None);
+    let refused = o.try_quote(&config, &b).await;
+    let stranger = matches!(refused, Err(Refusal::SignInMissing));
+    assert!(stranger, "{refused:?}");
+    let b = Batch(linked(o.link(1)), o.value, vec![&o.k], None);
+    let draft = Draft {
+        wallet: o.wallet,
+        create: None,
+        data: o.authorize(&b, None).await,
+    };
+    let debt = U256::ONE;
+    let owing = |_| {
+        Ok(relayer::check::Terms {
+            debt,
+            ..Default::default()
+        })
+    };
+    let owed = draft.quote_with(&o.relayer, &o.config(), owing).await;
+    let owes = matches!(owed, Err(Refusal::DebtOwed { debt: d }) if d == debt);
+    assert!(owes, "{owed:?}");
+}
+
+/// Where onboarding is unsponsored, a wallet that never had a session gets no sign-in,
+/// with code or without, and another's is capped at `login_gas` over
+/// `session_gas_limit`.
+#[tokio::test]
+async fn unsponsored_only_a_wallet_that_had_a_session_signs_in() {
+    let o = Onboarding::new(true).await;
+    let capped = |sponsor_onboarding, limit| Config {
+        sponsor_onboarding,
+        session_gas_limit: 1,
+        login_gas: limit - 1,
+        ..o.config()
+    };
+    let unsponsored = capped(false, o.config().max_gas_limit);
+    let onboarding = Batch(o.onboarding(), o.value, vec![&o.k], None);
+    let refund = o.repay(o.value + U256::from(CLAIMED / 100));
+    let login = Batch(o.signing_in(2, vec![refund]), o.value, vec![&o.k], None);
+    let refused = async |b: &Batch<'_>| {
+        let quoted = o.try_quote(&unsponsored, b).await;
+        assert!(
+            matches!(quoted, Err(Refusal::OnboardingUnsponsored)),
+            "{quoted:?}"
+        );
+    };
+    refused(&onboarding).await;
+    let factory = WalletFactory::new(o.stack.factory, &o.owner);
+    let create = &o.create;
+    mined!(factory.createWallet(create.platform_id, create.id_node, create.salt));
+    refused(&onboarding).await;
+    refused(&login).await;
+    o.quote_with(&o.config(), &onboarding).await;
+    o.land(&o.sign(&o.onboarding()).await, o.value).await;
+    let gas = o.quote_with(&unsponsored, &login).await.gas_limit;
+    let low = gas - 10_000; // a dummy signature's zero bytes vary
+    let over = o.try_quote(&capped(false, low), &login).await;
+    let named = matches!(over, Err(Refusal::GasLimitTooHigh { max }) if max == low);
+    assert!(named, "{over:?}");
+    o.quote_with(&capped(true, low), &login).await;
 }
 
 /// A session added by a batch signs nothing at its block's time, and signs from the
@@ -751,7 +999,8 @@ async fn a_new_devices_login_at_the_head_signs_its_batch() {
 }
 
 /// A call that burns most of the run is quoted at most the whole run's gas, not its
-/// own and a quarter; a batch of over 8 calls is quoted the whole run's for each.
+/// own and a quarter; a batch of 8 calls is quoted per call, and one of over 8 the
+/// whole run's for each.
 #[tokio::test]
 async fn floors_are_at_most_the_run_and_the_run_past_8_calls() {
     let o = Onboarding::new(true).await;
@@ -787,10 +1036,14 @@ async fn floors_are_at_most_the_run_and_the_run_past_8_calls() {
     let (q, run) = quoted(&b).await;
     assert_eq!(q.call_gas[1], run, "{:?}", q.call_gas);
     let empty = call(Address::repeat_byte(0x33), U256::ZERO, vec![]);
-    let mut calls = vec![empty; 7];
-    calls.push(o.repay(r));
-    let b = Batch(o.signing_in(2, calls), o.value, vec![&o.k], None);
-    let (q, run) = quoted(&b).await;
+    let batch = |empties: usize| {
+        let mut calls = vec![empty.clone(); empties];
+        calls.push(o.repay(r));
+        Batch(o.signing_in(2, calls), o.value, vec![&o.k], None)
+    };
+    let (q, run) = quoted(&batch(6)).await; // eight calls: measured on its cuts
+    assert!(q.call_gas[1] < run, "{:?}", q.call_gas);
+    let (q, run) = quoted(&batch(7)).await;
     assert_eq!(q.call_gas, vec![run; 9]);
 }
 

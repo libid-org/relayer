@@ -2,7 +2,10 @@
 //! canonical data, the refund, the target, what kind of batch it is, the deadline
 //! and the gas limit.
 
-use std::fmt::Display;
+use std::{
+    collections::BTreeSet,
+    fmt::Display,
+};
 
 use alloy::{
     eips::BlockId,
@@ -14,10 +17,13 @@ use alloy::{
         U256,
     },
     providers::Provider,
-    rpc::types::{
-        simulate::SimCallResult,
-        BlockOverrides,
-        TransactionRequest,
+    rpc::{
+        json_rpc::ErrorPayload,
+        types::{
+            simulate::SimCallResult,
+            BlockOverrides,
+            TransactionRequest,
+        },
     },
     sol_types::{
         SolCall,
@@ -72,10 +78,11 @@ pub type Identity = (B256, B256);
 /// What the relayer pays for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// A batch that signs its wallet in.
-    SignIn,
-    /// A batch of an existing wallet signed only by sessions live at its `at`.
-    Session,
+    /// A batch that signs its wallet in, with this many [`logins`].
+    SignIn(u64),
+    /// A batch of an existing wallet signed only by sessions live at its `at`, with this
+    /// many [`logins`].
+    Session(u64),
     /// A session batch of refund calls only.
     Repay,
 }
@@ -83,19 +90,24 @@ pub enum Kind {
 impl Kind {
     /// Whether the batch may repay its identity's debt: a repay batch or a sign-in.
     pub(crate) fn repays(self) -> bool {
-        !matches!(self, Self::Session)
+        !matches!(self, Self::Session(_))
     }
 
-    /// Whether its gas counts in its identity's windows.
+    /// Whether its gas counts in its identity's windows: not with a login, whose fresh
+    /// proof bounds it.
     pub(crate) fn windowed(self) -> bool {
-        matches!(self, Self::Session | Self::Repay)
+        matches!(self, Self::Session(0) | Self::Repay)
     }
 
     /// The highest gas limit of its kind.
     pub(crate) fn max_gas(self, config: &Config) -> u64 {
         match self {
-            Self::SignIn => config.max_gas_limit,
-            Self::Session => config.session_gas_limit,
+            Self::SignIn(_) if config.sponsor_onboarding => config.max_gas_limit,
+            Self::SignIn(logins) | Self::Session(logins) => config
+                .login_gas
+                .saturating_mul(logins)
+                .saturating_add(config.session_gas_limit)
+                .min(config.max_gas_limit),
             Self::Repay => config.repay_gas_limit,
         }
     }
@@ -154,6 +166,10 @@ pub struct Request {
 /// A request that passed every check: the only thing the relayer queues.
 #[derive(Clone, Debug)]
 pub struct Checked {
+    /// The wallet that runs the batch.
+    pub(crate) wallet: Address,
+    /// The batch's deadline.
+    pub(crate) deadline: u64,
     /// The transaction to send, at the cap from R; simulated at its cap bounded by M.
     pub(crate) tx: TransactionRequest,
     /// `R - value`: the most a send may cost the relayer.
@@ -168,6 +184,8 @@ pub struct Checked {
     pub(crate) owed: U256,
     /// The surcharge the refund pays.
     pub(crate) surcharge: U256,
+    /// What the refund keeps for the [`second_step`], 0 without one.
+    pub(crate) reserved: U256,
 }
 
 /// Why a request is not sent.
@@ -179,7 +197,8 @@ pub enum Refusal {
     RefundMissing,
     /// The batch carries no sign-in, a top-level `addSessionByLogin` of the wallet or
     /// its `linkIdentity` while it never had a session, and is not a batch of an
-    /// existing wallet signed only by sessions live at its `at`.
+    /// existing wallet signed only by sessions live at its `at`, at most
+    /// [`SESSIONS`] of them.
     SignInMissing,
     /// The batch creates its wallet on a chain that sponsors no onboarding.
     OnboardingUnsponsored,
@@ -200,6 +219,11 @@ pub enum Refusal {
     /// The gas limit is above the configured `max_gas_limit`.
     GasLimitTooHigh {
         /// The highest gas limit relayed.
+        max: u64,
+    },
+    /// The batch carries more logins than the relayer makes room for.
+    TooManyLogins {
+        /// The most logins of a batch.
         max: u64,
     },
     /// The signed transaction would be over the bytes a node's pool accepts.
@@ -281,6 +305,7 @@ impl Refusal {
             Self::RefundTooLow { .. } => "RefundTooLow",
             Self::GasLimitTooLow { .. } => "GasLimitTooLow",
             Self::GasLimitTooHigh { .. } => "GasLimitTooHigh",
+            Self::TooManyLogins { .. } => "TooManyLogins",
             Self::TooLarge { .. } => "TooLarge",
             Self::ValueTooHigh { .. } => "ValueTooHigh",
             Self::UnknownWallet => "UnknownWallet",
@@ -321,14 +346,16 @@ impl Request {
         let identity = genesis(provider, wallet, create);
         let parts = (&message, &authorization, &executions[..]);
         let kind = kind(provider, config, wallet, parts);
+        let second = second_step(provider, config, wallet, &executions);
         // The target refuses before the kind.
         let target = async {
-            let (call, identity, kind) = tokio::join!(call, identity, kind);
+            let (call, identity, kind, second) =
+                tokio::join!(call, identity, kind, second);
             let call = call?;
-            Ok((call, kind?, identity?))
+            Ok((call, kind?, identity?, second?))
         };
         // Only the target and the kind refuse for the request; the rest fail as the node.
-        let (header, (call, kind, identity), tip, l1_fee_bound) = tokio::try_join!(
+        let (header, (call, kind, identity, second), tip, l1_fee_bound) = tokio::try_join!(
             gas::latest(provider),
             target,
             gas::tip(provider, config.tip_percentile),
@@ -352,7 +379,9 @@ impl Request {
         let terms = terms(identity).map_err(Refusal::Node)?;
         terms.admit(kind)?;
         let head = gas::Head::of(config, &header)?;
-        let cost = gas::cost(self.gas_limit, head.floor, l1_fee_bound);
+        let (root_gas, root_l1) = second;
+        let (gas, l1) = (self.gas_limit + root_gas, l1_fee_bound + root_l1);
+        let cost = gas::cost(gas, head.floor, l1);
         let (owed, surcharge) = (terms.debt, terms.surcharge(cost, config));
         let due = cost.saturating_add(owed).saturating_add(surcharge);
         let Some(net) = refund.checked_sub(value).filter(|net| *net >= due) else {
@@ -365,7 +394,7 @@ impl Request {
             gas::simulate(provider, &call, late),
             cuts(provider, config, (wallet, create), parts, &executions, late),
         );
-        let before = cuts.map(|cuts| before(&cuts, &executions));
+        let before = cuts?.map(|cuts| before(&cuts, &executions));
         let (create, priced_for) = (create.is_some(), self.gas_limit);
         let refunds = refunds(&executions, config.relayer);
         let fillable = gas::fillable(&message, &authorization, refunds);
@@ -376,9 +405,10 @@ impl Request {
             priced_for,
             fillable,
         )?;
-        // The fee cap the rest of the refund pays for at the limit sent: at least the
+        // The fee cap the rest of the refund pays for at the limits sent: at least the
         // floor.
-        let cap = (net - owed - surcharge - l1_fee_bound) / U256::from(limit);
+        let cap = (net - owed - surcharge - l1) / U256::from(limit + root_gas);
+        let reserved = cap * U256::from(root_gas) + root_l1;
         let cap = u128::try_from(cap).unwrap_or(u128::MAX);
         let at_cap = |cap: u128| {
             call.clone()
@@ -392,6 +422,8 @@ impl Request {
         simulate(provider, &at_cap(sent), None, late).await?;
         let tx = at_cap(cap);
         Ok(Checked {
+            wallet,
+            deadline,
             tx,
             net,
             l1_fee_bound,
@@ -399,6 +431,7 @@ impl Request {
             kind,
             owed,
             surcharge,
+            reserved,
         })
     }
 }
@@ -417,8 +450,8 @@ fn refund(executions: &[Execution], relayer: Address) -> Option<U256> {
     refunds(executions, relayer).reduce(U256::saturating_add)
 }
 
-/// What the relayer pays for: a batch that signs its wallet in, unless it creates the
-/// wallet where onboarding is unsponsored; else a batch of an existing wallet whose
+/// What the relayer pays for: a batch that signs its wallet in, unless the wallet never
+/// had a session where onboarding is unsponsored; else a batch of an existing wallet whose
 /// every signature is by a session live at its `at`, a repay batch when its calls are
 /// all refunds; else `SignInMissing`.
 pub(crate) async fn kind<P: Provider>(
@@ -432,11 +465,13 @@ pub(crate) async fn kind<P: Provider>(
     ),
 ) -> Result<Kind, Refusal> {
     let new = provider.get_code_at(wallet).await.map_err(node)?.is_empty();
+    let logins = logins(provider, config, wallet, executions).await?;
     match signed_in(provider, wallet, new, executions).await {
-        Ok(()) if new && !config.sponsor_onboarding => {
-            Err(Refusal::OnboardingUnsponsored)
-        }
-        Ok(()) => Ok(Kind::SignIn),
+        Ok(()) if config.sponsor_onboarding => Ok(Kind::SignIn(logins)),
+        Ok(()) => match had_session(provider, wallet, new).await? {
+            true => Ok(Kind::SignIn(logins)),
+            false => Err(Refusal::OnboardingUnsponsored),
+        },
         Err(Refusal::SignInMissing) if !new => {
             let at = message.at.to::<u64>();
             if !live(provider, wallet, authorization, at).await? {
@@ -445,15 +480,18 @@ pub(crate) async fn kind<P: Provider>(
             let repays = refunds(executions, config.relayer).count() == executions.len();
             Ok(match repays && !executions.is_empty() {
                 true => Kind::Repay,
-                false => Kind::Session,
+                false => Kind::Session(logins),
             })
         }
         Err(e) => Err(e),
     }
 }
 
+/// The most sessions a session batch is signed by.
+pub const SESSIONS: usize = 16;
+
 /// Every one of `authorization`'s signatures, at least one, is by a session of `wallet`
-/// live now and active before `at`.
+/// live now and active before `at`, of at most [`SESSIONS`]; each read once.
 async fn live<P: Provider>(
     provider: &P,
     wallet: Address,
@@ -461,15 +499,96 @@ async fn live<P: Provider>(
     at: u64,
 ) -> Result<bool, Refusal> {
     let wallet = IWebWallet::new(wallet, provider);
-    let signatures = &authorization.signatures;
-    for signature in signatures {
-        let session = wallet.sessionOf(signature.key.clone());
-        let session = session.call().await.map_err(node)?;
+    let keys: BTreeSet<&Bytes> =
+        authorization.signatures.iter().map(|s| &s.key).collect();
+    if keys.is_empty() || keys.len() > SESSIONS {
+        return Ok(false);
+    }
+    for key in keys {
+        let session = wallet.sessionOf(key.clone()).call().await.map_err(node)?;
         if session.identity == B256::ZERO || session.activeAt.to::<u64>() >= at {
             return Ok(false);
         }
     }
-    Ok(!signatures.is_empty())
+    Ok(true)
+}
+
+/// The most logins of a batch: a wallet's threshold of 2 takes two.
+pub(crate) const LOGINS: usize = 2;
+
+/// The wallet functions that take a login.
+const LOGIN_CALLS: [[u8; 4]; 3] = [
+    IWebWallet::addSessionByLoginCall::SELECTOR,
+    IWebWallet::linkIdentityCall::SELECTOR,
+    IWebWallet::removeSessionsByLoginCall::SELECTOR,
+];
+
+/// How many logins the batch carries: its top-level calls of a login function, on its
+/// own wallet or another of the factory's. Each takes a fresh proof, which the wallet
+/// registry spends. `TooManyLogins` above [`LOGINS`].
+async fn logins<P: Provider>(
+    provider: &P,
+    config: &Config,
+    wallet: Address,
+    executions: &[Execution],
+) -> Result<u64, Refusal> {
+    let takes = |e: &&Execution| LOGIN_CALLS.iter().any(|s| e.callData.starts_with(s));
+    let mut logins = 0;
+    for e in executions.iter().filter(takes).take(LOGINS + 1) {
+        let counts = calls_own(e, wallet) || {
+            let target = check_target(provider, config.factory, e.target);
+            matches!(target.await.map_err(node)?, Some(Target::FactoryWallet(_)))
+        };
+        logins += u64::from(counts);
+    }
+    let max = LOGINS as u64;
+    (logins <= max)
+        .then_some(logins)
+        .ok_or(Refusal::TooManyLogins { max })
+}
+
+/// Whether `e`, a top-level call of `wallet`'s batch, calls `wallet` itself.
+fn calls_own(e: &Execution, wallet: Address) -> bool {
+    e.target == wallet || e.target == Address::ZERO
+}
+
+/// The gas limit of a second step. A root operation needs up to 132k, the revoke of a
+/// passkey that is the last admin session; one that needs more than this limit does not
+/// run at it, so it is not sent.
+const ROOT_GAS: u64 = 150_000;
+
+/// The second step of a batch: `wallet`'s `executeRoot(id)`.
+pub(crate) fn execute_root(wallet: Address, id: B256) -> TransactionRequest {
+    let execute = IWebWallet::executeRootCall::new((id,)).abi_encode();
+    let tx = TransactionRequest::default().to(wallet);
+    tx.input(execute.into()).gas_limit(ROOT_GAS)
+}
+
+/// The gas limit and L1 fee bound of the second step that the batch's refund pays for: of
+/// the one root operation that it queues in its own wallet, when the wallet's root delay
+/// is at most `max_root_delay`. Zeros without one.
+pub(crate) async fn second_step<P: Provider>(
+    provider: &P,
+    config: &Config,
+    wallet: Address,
+    executions: &[Execution],
+) -> Result<(u64, U256), Refusal> {
+    let queue = IWebWallet::queueRootCall::SELECTOR;
+    let queues = |e: &&Execution| calls_own(e, wallet) && e.callData.starts_with(&queue);
+    if executions.iter().filter(queues).count() != 1 {
+        return Ok((0, U256::ZERO));
+    }
+    // A wallet with no code gets no delay from its creation.
+    let code = provider.get_code_at(wallet).await.map_err(node)?;
+    if !code.is_empty() {
+        let delay = IWebWallet::new(wallet, provider).rootDelay().call().await;
+        if u64::from(delay.map_err(node)?) > config.max_root_delay.as_secs() {
+            return Ok((0, U256::ZERO));
+        }
+    }
+    let (tx, at) = (execute_root(wallet, B256::ZERO), BlockId::latest());
+    let l1 = gas::l1_fee_bound(provider, config, &tx, ROOT_GAS, at).await?;
+    Ok((ROOT_GAS, l1))
 }
 
 /// `SignInMissing` unless the batch signs its wallet in: a top-level call of the wallet,
@@ -484,7 +603,7 @@ async fn signed_in<P: Provider>(
 ) -> Result<(), Refusal> {
     let own = executions
         .iter()
-        .filter(|e| e.target == wallet || e.target == Address::ZERO)
+        .filter(|e| calls_own(e, wallet))
         .filter_map(|e| e.callData.get(..4));
     let selectors: Vec<&[u8]> = own.collect();
     let calls = |selector: [u8; 4]| selectors.contains(&&selector[..]);
@@ -494,14 +613,23 @@ async fn signed_in<P: Provider>(
     if !calls(IWebWallet::linkIdentityCall::SELECTOR) {
         return Err(Refusal::SignInMissing);
     }
-    if new {
-        return Ok(());
-    }
-    let wallet = IWebWallet::new(wallet, provider);
-    match wallet.hadSession().call().await.map_err(node)? {
+    match had_session(provider, wallet, new).await? {
         false => Ok(()),
         true => Err(Refusal::SignInMissing),
     }
+}
+
+/// Whether `wallet` ever had a session: never while it is `new`, with no code.
+async fn had_session<P: Provider>(
+    provider: &P,
+    wallet: Address,
+    new: bool,
+) -> Result<bool, Refusal> {
+    if new {
+        return Ok(false);
+    }
+    let wallet = IWebWallet::new(wallet, provider);
+    wallet.hadSession().call().await.map_err(node)
 }
 
 /// The values of the batch's top-level `Execution(relayer, R, "")` calls.
@@ -545,7 +673,8 @@ pub(crate) type Cut = (u64, u64);
 
 /// Each cut of `message`'s batch, its first `k` calls with their floors for `k` from 0
 /// to all, run in one block at `time` to its signatures, which sign only the whole
-/// batch. `None` with over [`PREFIXES`] calls, or a cut that does not run to them.
+/// batch. `None` with over [`PREFIXES`] calls, or a cut that does not run to them; a
+/// node error as `Node`.
 pub(crate) async fn cuts<P: Provider>(
     provider: &P,
     config: &Config,
@@ -553,9 +682,9 @@ pub(crate) async fn cuts<P: Provider>(
     (message, authorization): (&ExecuteMessage, &ExecuteAuthorization),
     executions: &[Execution],
     time: u64,
-) -> Option<Vec<Cut>> {
+) -> Result<Option<Vec<Cut>>, Refusal> {
     if executions.len() > PREFIXES {
-        return None;
+        return Ok(None);
     }
     let cut = |k: usize| {
         let message = ExecuteMessage {
@@ -567,16 +696,18 @@ pub(crate) async fn cuts<P: Provider>(
         Some(outer(config, wallet, create, &data, message.value))
     };
     let cuts: Option<Vec<_>> = (0..=executions.len()).map(cut).collect();
-    let cuts = cuts?;
+    let Some(cuts) = cuts else {
+        return Ok(None);
+    };
     let input = |c: &TransactionRequest| c.input().map(|i| gas::floor(i));
     let floors: Vec<_> = cuts.iter().map(|c| input(c).unwrap_or_default()).collect();
-    let runs = gas::simulate_all(provider, cuts, time).await.ok()?;
+    let runs = gas::simulate_all(provider, cuts, time).await?;
     let unsigned = IWebWallet::ExecutionNotSigned::SELECTOR;
     let ran = |r: &SimCallResult| r.status || r.return_data[..] == unsigned;
     if runs.len() != executions.len() + 1 || !runs.iter().all(ran) {
-        return None;
+        return Ok(None);
     }
-    Some(runs.iter().map(|r| r.gas_used).zip(floors).collect())
+    Ok(Some(runs.iter().map(|r| r.gas_used).zip(floors).collect()))
 }
 
 /// The gas used before each call of the batch: its cut before it, with the calldata
@@ -749,10 +880,16 @@ async fn simulate<P: Provider>(
 /// What a `Node` refusal of a node's error response starts with.
 const ANSWERED: &str = "the node answered: ";
 
+/// A node's error response to a call that reverted: code 3, or a message naming a
+/// revert, as geth's `execution reverted` with no data.
+pub(crate) fn reverts(resp: &ErrorPayload) -> bool {
+    resp.code == 3 || resp.message.contains("revert")
+}
+
 /// A revert, a node's error response, or another node error.
 pub(crate) fn refusal(e: TransportError) -> Refusal {
     match e.as_error_resp() {
-        Some(resp) if resp.code == 3 => {
+        Some(resp) if reverts(resp) => {
             reverted(resp.as_revert_data().unwrap_or_default())
         }
         Some(resp) => {
@@ -775,4 +912,47 @@ pub(crate) fn reverted(data: Bytes) -> Refusal {
 
 pub(crate) fn node(e: impl Display) -> Refusal {
     Refusal::Node(e.to_string())
+}
+
+/// A ledger failure, refused as the node's and named the ledger's.
+pub(crate) fn ledger_failure(e: impl Display) -> Refusal {
+    Refusal::Node(format!("the ledger: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy::rpc::json_rpc::ErrorPayload;
+    use libid_contracts::bindings::wallet::IWebWallet::IWebWalletCalls;
+
+    use super::*;
+
+    #[test]
+    fn a_revert_with_no_data_answered_as_an_error_is_a_revert() {
+        let resp = ErrorPayload {
+            code: -32000,
+            message: "execution reverted".into(),
+            data: None,
+        };
+        let refused = refusal(TransportError::ErrorResp(resp));
+        assert!(matches!(refused, Refusal::Reverted { .. }), "{refused:?}");
+    }
+
+    /// A login function takes a platform, a verifier's version and a payload first.
+    #[test]
+    fn every_login_function_of_the_wallet_is_counted() {
+        let types = |s: &str| {
+            let types = s.split(['(', ',', ')']).skip(1).take(3);
+            types.eq(["bytes32", "uint16", "bytes"])
+        };
+        let calls = IWebWalletCalls::SELECTORS
+            .iter()
+            .zip(IWebWalletCalls::SIGNATURES);
+        let logins = calls
+            .filter(|(_, s)| types(s))
+            .map(|(selector, _)| *selector);
+        let (mut logins, mut known): (Vec<_>, _) = (logins.collect(), LOGIN_CALLS);
+        logins.sort_unstable();
+        known.sort_unstable();
+        assert_eq!(logins, known, "the contracts' login functions changed");
+    }
 }
